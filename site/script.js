@@ -145,11 +145,25 @@
 
   const trustedDownload = (url) => typeof url === 'string' && url.startsWith(`${repository}/releases/download/`);
   const megabytes = (bytes) => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  // The page ships a version in its markup. Metadata may only move it forward: a stale
+  // release.json used to rewrite 1.1.1 links back to 1.1.0 while the API was unreachable (F-002).
+  let currentVersion = '0.0.0';
+  const versionAtLeast = (candidate) => {
+    const parse = (value) => String(value).split('.').map((part) => Number.parseInt(part, 10) || 0);
+    const next = parse(candidate);
+    const current = parse(currentVersion);
+    for (let index = 0; index < 3; index++) {
+      if (next[index] !== current[index]) return next[index] > current[index];
+    }
+    return true;
+  };
   const applyRelease = (release, freshlyChecked) => {
     if (!release || !/^\d+\.\d+\.\d+$/.test(release.version)) return false;
+    if (!versionAtLeast(release.version)) return false;
     const assets = release.assets;
     if (!assets || !['standard', 'lite', 'installer', 'checksums'].every((kind) => trustedDownload(assets[kind]?.url))) return false;
     if (![assets.standard.bytes, assets.lite.bytes, assets.installer.bytes].every((size) => Number.isSafeInteger(size) && size > 0)) return false;
+    currentVersion = release.version;
     document.querySelectorAll('[data-download]').forEach((link) => { link.href = assets[link.dataset.download].url; });
     document.querySelectorAll('[data-version]').forEach((label) => { label.textContent = release.version; });
     document.querySelector('#release-detail').textContent = `${freshlyChecked ? '最新版' : '已核验版本'} ${release.version} · 安装包 ${megabytes(assets.installer.bytes)} · 无需预装 .NET`;
@@ -169,6 +183,9 @@
     } finally { clearTimeout(timer); }
   };
   const loadRelease = async () => {
+    // Seed from the page's own markup; a local metadata file older than it must not regress links.
+    const seeded = document.querySelector('[data-version]')?.textContent?.trim() || '';
+    if (/^\d+\.\d+\.\d+$/.test(seeded)) currentVersion = seeded;
     try { applyRelease(await fetchJson('release.json'), false); } catch { /* Native links remain usable without metadata. */ }
     try {
       const latest = await fetchJson('https://api.github.com/repos/xiaopeng66/ClipBar/releases/latest');
