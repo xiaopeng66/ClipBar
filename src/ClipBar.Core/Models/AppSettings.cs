@@ -1,4 +1,6 @@
-﻿namespace ClipBar.Core.Models;
+﻿using System.Text.Json.Serialization;
+
+namespace ClipBar.Core.Models;
 
 public sealed class AppSettings
 {
@@ -7,10 +9,17 @@ public sealed class AppSettings
 
     public string Hotkey { get; set; } = "Win+Alt+V";
 
-    public int MaxItems { get; set; } = 500;
+    /// <summary>Last finite history limit. Retention decisions count ordinary rows only.</summary>
+    public long MaxItems { get; set; } = 500;
+
+    /// <summary>When enabled, history is not automatically trimmed.</summary>
+    public bool UnlimitedHistory { get; set; }
 
     /// <summary>System, Light, or Dark.</summary>
     public string Theme { get; set; } = "System";
+
+    /// <summary>Startup UI language: zh-CN (default) or en.</summary>
+    public string Language { get; set; } = "zh-CN";
 
     /// <summary>
     /// How an image clip is previewed in the panel: "Large" scales the screenshot to the card's
@@ -22,8 +31,16 @@ public sealed class AppSettings
 
     public bool PasteOnClick { get; set; } = true;
 
-    /// <summary>Stay open after a paste so several clips can be pasted in a row.</summary>
-    public bool KeepPanelOpenAfterPaste { get; set; }
+    /// <summary>Begin each panel session pinned; the session pin remains independently toggleable.</summary>
+    public bool OpenPanelPinnedByDefault { get; set; }
+
+    /// <summary>Source compatibility only. The old JSON field is migrated by JsonSettingsStore.</summary>
+    [JsonIgnore]
+    public bool KeepPanelOpenAfterPaste
+    {
+        get => OpenPanelPinnedByDefault;
+        set => OpenPanelPinnedByDefault = value;
+    }
 
     /// <summary>
     /// Panel geometry is stored in DIPs. When <see cref="HasPanelPosition"/> is false, the panel
@@ -101,10 +118,12 @@ public sealed class AppSettings
         Version = Version,
         Hotkey = Hotkey,
         MaxItems = MaxItems,
+        UnlimitedHistory = UnlimitedHistory,
         Theme = Theme,
+        Language = Language,
         ImagePreview = ImagePreview,
         PasteOnClick = PasteOnClick,
-        KeepPanelOpenAfterPaste = KeepPanelOpenAfterPaste,
+        OpenPanelPinnedByDefault = OpenPanelPinnedByDefault,
         HasPanelPosition = HasPanelPosition,
         PanelPositionMode = PanelPositionMode,
         PanelPositionInPixels = PanelPositionInPixels,
@@ -127,16 +146,15 @@ public sealed class AppSettings
     };
 
     /// <summary>
-    /// Canonicalises the values a user can type loosely: clamps the item count to the supported
-    /// range, trims the hotkey and the excluded-app names, drops blank entries and removes
-    /// case-insensitive duplicates. Applied both when saving and when comparing, so a form that
-    /// differs from the live settings only by stray whitespace is not treated as an edit.
+    /// Canonicalises user-editable values, trims the hotkey and excluded-app names, drops blank
+    /// entries and removes case-insensitive duplicates. Applied both when saving and when
+    /// comparing, so a form that differs only by stray whitespace is not treated as an edit.
     /// Every field tolerates null: a hand-edited settings.json can carry explicit nulls, and an
     /// NRE here used to bypass the settings-store quarantine and crash every startup (G-03).
     /// </summary>
     public AppSettings Normalize()
     {
-        MaxItems = Math.Clamp(MaxItems, 10, 5000);
+        MaxItems = Math.Max(0, MaxItems);
         HoldDurationMs = Math.Clamp(HoldDurationMs <= 0 ? 600 : HoldDurationMs, 200, 2000);
         DragThresholdPx = Math.Clamp(DragThresholdPx <= 0 ? 15 : DragThresholdPx, 4, 100);
         FloatingAutoHideMs = Math.Clamp(FloatingAutoHideMs <= 0 ? 1000 : FloatingAutoHideMs, 300, 10000);
@@ -144,6 +162,7 @@ public sealed class AppSettings
         PanelHeight = Math.Clamp(PanelHeight <= 0 ? 620 : PanelHeight, 480, 1600);
         Hotkey = Hotkey?.Trim() ?? string.Empty;
         Theme = CanonicalTheme(Theme);
+        Language = CanonicalLanguage(Language);
         ImagePreview = CanonicalImagePreview(ImagePreview);
         PanelPositionMode = CanonicalPanelPositionMode(PanelPositionMode);
         ExcludedApps ??= [];
@@ -155,9 +174,6 @@ public sealed class AppSettings
         return this;
     }
 
-    /// <summary>Maps any stored or typed preview value onto the three supported sizes. Legacy
-    /// "Original"/"Thumbnail" map onto Large/Medium so an upgrade keeps the user's pick (G-24:
-    /// one canonical mapping shared by settings, the window and the rows).</summary>
     /// <summary>
     /// Three real modes: Remember restores the saved spot, MonitorCenter centres on the monitor
     /// under the pointer, CursorAnchor opens next to the pointer itself. Legacy aliases keep
@@ -171,6 +187,13 @@ public sealed class AppSettings
         _ => "MonitorCenter",
     };
 
+    /// <summary>Canonical UI-language code, independent of the operating-system culture.</summary>
+    public static string CanonicalLanguage(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        "en" => "en",
+        _ => "zh-CN",
+    };
+
     /// <summary>Only System/Light/Dark are real themes; anything else falls back to System (C2).</summary>
     public static string CanonicalTheme(string? value) => value?.Trim().ToLowerInvariant() switch
     {
@@ -179,6 +202,9 @@ public sealed class AppSettings
         _ => "System",
     };
 
+    /// <summary>Maps any stored or typed preview value onto the three supported sizes. Legacy
+    /// "Original"/"Thumbnail" map onto Large/Medium so an upgrade keeps the user's pick (G-24:
+    /// one canonical mapping shared by settings, the window and the rows).</summary>
     public static string CanonicalImagePreview(string? value) => value?.Trim().ToLowerInvariant() switch
     {
         "small" => "Small",
@@ -201,10 +227,12 @@ public sealed class AppSettings
 
         return string.Equals(left.Hotkey, right.Hotkey, StringComparison.OrdinalIgnoreCase)
             && left.MaxItems == right.MaxItems
+            && left.UnlimitedHistory == right.UnlimitedHistory
             && string.Equals(left.Theme, right.Theme, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(left.Language, right.Language, StringComparison.Ordinal)
             && string.Equals(left.ImagePreview, right.ImagePreview, StringComparison.OrdinalIgnoreCase)
             && left.PasteOnClick == right.PasteOnClick
-            && left.KeepPanelOpenAfterPaste == right.KeepPanelOpenAfterPaste
+            && left.OpenPanelPinnedByDefault == right.OpenPanelPinnedByDefault
             && left.HasPanelPosition == right.HasPanelPosition
             && string.Equals(left.PanelPositionMode, right.PanelPositionMode, StringComparison.OrdinalIgnoreCase)
             && left.PanelPositionInPixels == right.PanelPositionInPixels

@@ -2,6 +2,9 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+        xmlns:loc="clr-namespace:ClipBar.App.Localization"
+        xmlns:services="clr-namespace:ClipBar.App.Services"
+        xmlns:controls="clr-namespace:ClipBar.App.Controls"
         Title="ClipBar"
         Width="300"
         MinWidth="0"
@@ -14,142 +17,104 @@
         Topmost="True"
         Background="{DynamicResource AppSurfaceBrush}"
         AllowsTransparency="False"
-        FontFamily="Segoe UI Variable Text, Segoe UI"
-        FontSize="12"
+        FontFamily="{x:Static services:AppTypography.UiFontFamily}"
+        FontSize="{x:Static services:AppTypography.BodySize}"
+        FontWeight="{x:Static services:AppTypography.NormalWeight}"
         TextOptions.TextFormattingMode="Ideal"
         TextOptions.TextRenderingMode="ClearType"
         UseLayoutRounding="True"
         SnapsToDevicePixels="True"
         TextElement.Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+        services:HistoryHoverPreview.IsEnabled="True"
         Deactivated="Window_Deactivated"
         PreviewKeyDown="Window_PreviewKeyDown">
 
     <Window.Resources>
-        <!-- The compact list used the theme's stock ScrollBar: it draws arrow buttons and its
-             thumb grows to the left on hover, so the indicator sat off-centre from the arrows
-             and from the gutter used by the main panel. A 10 DIP transparent hit area with a
-             6 DIP pill centred inside keeps the indicator where it is, themed or not. -->
-        <Style TargetType="ScrollBar">
-            <Setter Property="Width" Value="10" />
-            <Setter Property="MinWidth" Value="10" />
-            <Setter Property="MaxWidth" Value="10" />
-            <Setter Property="Background" Value="Transparent" />
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="ScrollBar">
-                        <Grid Background="Transparent">
-                            <Track x:Name="PART_Track" IsDirectionReversed="True">
-                                <Track.Thumb>
-                                    <Thumb>
-                                        <Thumb.Template>
-                                            <ControlTemplate TargetType="Thumb">
-                                                <Grid Background="Transparent">
-                                                    <Border x:Name="ThumbBody"
-                                                            Margin="2,0"
-                                                            CornerRadius="3"
-                                                            Background="{DynamicResource TextFillColorSecondaryBrush}"
-                                                            Opacity="0.45" />
-                                                </Grid>
-                                                <ControlTemplate.Triggers>
-                                                    <Trigger Property="IsMouseOver" Value="True">
-                                                        <Setter TargetName="ThumbBody" Property="Opacity" Value="0.75" />
-                                                    </Trigger>
-                                                    <Trigger Property="IsDragging" Value="True">
-                                                        <Setter TargetName="ThumbBody" Property="Opacity" Value="0.75" />
-                                                    </Trigger>
-                                                </ControlTemplate.Triggers>
-                                            </ControlTemplate>
-                                        </Thumb.Template>
-                                    </Thumb>
-                                </Track.Thumb>
-                                <Track.IncreaseRepeatButton>
-                                    <RepeatButton Command="ScrollBar.PageDownCommand"
-                                                  Opacity="0" Focusable="False" IsTabStop="False" />
-                                </Track.IncreaseRepeatButton>
-                                <Track.DecreaseRepeatButton>
-                                    <RepeatButton Command="ScrollBar.PageUpCommand"
-                                                  Opacity="0" Focusable="False" IsTabStop="False" />
-                                </Track.DecreaseRepeatButton>
-                            </Track>
-                        </Grid>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/ClipBar;component/Themes/WindowChrome.xaml" />
+                <ResourceDictionary Source="/ClipBar;component/Themes/HistoryTypeBadges.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+            <!-- Shared fixed gutter for the compact list. -->
+            <Style TargetType="ScrollBar" BasedOn="{StaticResource AppScrollBar}" />
 
-        <!-- Compact row: one line of content, pastes on click. No source/time line and no
-             tooltip: the list is a picker, and the extra text made each row twice as tall. -->
-        <Style x:Key="CompactRow" TargetType="Button">
-            <Setter Property="Height" Value="32" />
-            <Setter Property="Padding" Value="10,0" />
-            <Setter Property="Margin" Value="3,1" />
-            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-            <Setter Property="Background" Value="Transparent" />
-            <Setter Property="BorderThickness" Value="0" />
-            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="Bg"
-                                CornerRadius="6"
-                                Background="Transparent"
-                                Padding="{TemplateBinding Padding}"
-                                SnapsToDevicePixels="True">
-                            <ContentPresenter HorizontalAlignment="Stretch"
-                                              VerticalAlignment="Center" />
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bg" Property="Background"
-                                        Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="Bg" Property="Background"
-                                        Value="{DynamicResource SubtleFillColorTertiaryBrush}" />
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-        <!-- A ListBox container with no visuals of its own: the row template draws everything
-             and the virtualising panel needs a ListBox (ItemsControl does not virtualise). -->
-        <Style x:Key="RowContainer" TargetType="ListBoxItem">
-            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-            <Setter Property="Padding" Value="0" />
-            <Setter Property="Background" Value="Transparent" />
-            <Setter Property="BorderThickness" Value="0" />
-            <Setter Property="Focusable"
-                    Value="{Binding KeyboardSelectionEnabled, RelativeSource={RelativeSource AncestorType=Window}}" />
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="ListBoxItem">
-                        <Border x:Name="RowBackground"
-                                Background="{TemplateBinding Background}"
-                                CornerRadius="6">
-                            <ContentPresenter />
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsSelected" Value="True">
-                                <Setter TargetName="RowBackground" Property="Background"
-                                        Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
-                            </Trigger>
-                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
-                                <Setter TargetName="RowBackground" Property="Background"
-                                        Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
+            <Style x:Key="CompactRow" TargetType="Button">
+                <Setter Property="Height" Value="{Binding ButtonHeight}" />
+                <Setter Property="Padding" Value="10,0" />
+                <Setter Property="Margin" Value="3,1" />
+                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="FocusVisualStyle" Value="{StaticResource AppKeyboardFocus}" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="Bg"
+                                    CornerRadius="{StaticResource AppControlCornerRadius}"
+                                    Background="Transparent"
+                                    Padding="{TemplateBinding Padding}"
+                                    SnapsToDevicePixels="True">
+                                <ContentPresenter HorizontalAlignment="Stretch"
+                                                  VerticalAlignment="Center" />
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Bg" Property="Background"
+                                            Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+                                </Trigger>
+                                <Trigger Property="IsPressed" Value="True">
+                                    <Setter TargetName="Bg" Property="Background"
+                                            Value="{DynamicResource SubtleFillColorTertiaryBrush}" />
+                                </Trigger>
+                                <Trigger Property="services:PointerSelectionVisual.IsPressed" Value="True">
+                                    <Setter TargetName="Bg" Property="Background"
+                                            Value="{DynamicResource SubtleFillColorTertiaryBrush}" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+            <!-- A ListBox container with no visuals of its own: the row template draws everything
+                 and the virtualising panel needs a ListBox (ItemsControl does not virtualise). -->
+            <Style x:Key="RowContainer" TargetType="ListBoxItem">
+                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                <Setter Property="Padding" Value="0" />
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="FocusVisualStyle" Value="{StaticResource AppKeyboardFocus}" />
+                <Setter Property="Focusable"
+                        Value="{Binding KeyboardSelectionEnabled, RelativeSource={RelativeSource AncestorType=Window}}" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="ListBoxItem">
+                            <Border x:Name="RowBackground"
+                                    Background="{TemplateBinding Background}"
+                                    CornerRadius="{StaticResource AppControlCornerRadius}">
+                                <ContentPresenter />
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsSelected" Value="True">
+                                    <Setter TargetName="RowBackground" Property="Background"
+                                            Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+                                </Trigger>
+                                <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                    <Setter TargetName="RowBackground" Property="Background"
+                                            Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+        </ResourceDictionary>
     </Window.Resources>
 
     <Grid ClipToBounds="True">
-        <Border CornerRadius="8"
+        <Border CornerRadius="{StaticResource AppWindowCornerRadius}"
                 Background="{DynamicResource AppSurfaceBrush}"
                 Opacity="{DynamicResource SurfaceLayerOpacity}" />
-        <Border CornerRadius="8"
+        <Border CornerRadius="{StaticResource AppWindowCornerRadius}"
                 BorderThickness="1"
                 BorderBrush="{DynamicResource SurfaceStrokeColorDefaultBrush}">
             <!-- A Grid (not a DockPanel): every child stretches to the full width, so the rows
@@ -163,7 +128,9 @@
 
                 <TextBlock x:Name="EmptyText"
                            Grid.Row="0"
-                           Text="还没有剪贴板记录"
+                           Text="{loc:Text Key=Compact.Empty}"
+                           FontSize="{x:Static services:AppTypography.SecondarySize}"
+                           FontWeight="{x:Static services:AppTypography.NormalWeight}"
                            Margin="12,12,12,8"
                            Visibility="Collapsed"
                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
@@ -186,6 +153,16 @@
                          VirtualizingStackPanel.IsVirtualizing="True"
                          VirtualizingStackPanel.VirtualizationMode="Recycling"
                          ItemContainerStyle="{StaticResource RowContainer}">
+                    <ListBox.Template>
+                        <ControlTemplate TargetType="ListBox">
+                            <ScrollViewer Style="{StaticResource AppGutterScrollViewer}"
+                                          Focusable="False" CanContentScroll="True"
+                                          VerticalScrollBarVisibility="Auto"
+                                          HorizontalScrollBarVisibility="Disabled">
+                                <ItemsPresenter />
+                            </ScrollViewer>
+                        </ControlTemplate>
+                    </ListBox.Template>
                     <ListBox.ItemsPanel>
                         <ItemsPanelTemplate>
                             <!-- The separator belongs to each row's top edge, so scrolling down
@@ -226,60 +203,64 @@
                                      Win32 focus here. Focusing would strip the target app's in-place
                                      rename edit of focus, which commits (cancels) the rename before
                                      the paste could fill it (measured on the desktop). -->
-                                <Button Style="{StaticResource CompactRow}"
+                                <controls:PointerHistoryRowButton Style="{StaticResource CompactRow}"
+                                        services:HistoryHoverPreview.Item="{Binding Item}"
                                         Focusable="False"
                                         Click="Row_Click"
-                                        AutomationProperties.Name="{Binding Title}">
+                                        AutomationProperties.Name="{Binding AccessibleName}"
+                                        AutomationProperties.HelpText="{Binding TruncationDescription}">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
 
-                                        <Image Grid.Column="0"
-                                               Width="28"
-                                               Height="28"
-                                               Margin="0,0,8,0"
-                                               Stretch="UniformToFill"
-                                               Source="{Binding Thumbnail}">
-                                            <Image.Style>
-                                                <Style TargetType="Image">
-                                                    <Setter Property="Visibility" Value="Collapsed" />
-                                                    <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding HasThumbnail}" Value="True">
-                                                            <Setter Property="Visibility" Value="Visible" />
-                                                        </DataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </Image.Style>
-                                        </Image>
-
-                                        <ui:SymbolIcon Grid.Column="0"
-                                                       Symbol="{Binding Glyph}"
-                                                       FontSize="15"
-                                                       Margin="0,0,8,0"
-                                                       VerticalAlignment="Center"
-                                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}">
-                                            <ui:SymbolIcon.Style>
-                                                <Style TargetType="ui:SymbolIcon">
-                                                    <Setter Property="Visibility" Value="Visible" />
-                                                    <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding HasThumbnail}" Value="True">
-                                                            <Setter Property="Visibility" Value="Collapsed" />
-                                                        </DataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </ui:SymbolIcon.Style>
-                                        </ui:SymbolIcon>
+                                        <Grid Grid.Column="0" Margin="0,0,8,0" VerticalAlignment="Center"
+                                              Width="{x:Static services:CompactImagePresentation.IconSize}"
+                                              Height="{x:Static services:CompactImagePresentation.IconSize}">
+                                            <Border Tag="{Binding Item.Kind}">
+                                                <Border.Style>
+                                                    <Style TargetType="Border" BasedOn="{StaticResource CompactTypeBadge}">
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding HasThumbnail}" Value="True">
+                                                                <Setter Property="Visibility" Value="Collapsed" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Border.Style>
+                                                <ui:SymbolIcon Style="{StaticResource CompactTypeGlyph}"
+                                                               HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                            </Border>
+                                            <controls:CompactThumbnailImage Source="{Binding Thumbnail}">
+                                                <controls:CompactThumbnailImage.Style>
+                                                    <Style TargetType="Image">
+                                                        <Setter Property="Visibility" Value="Collapsed" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding HasThumbnail}" Value="True">
+                                                                <Setter Property="Visibility" Value="Visible" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </controls:CompactThumbnailImage.Style>
+                                            </controls:CompactThumbnailImage>
+                                        </Grid>
 
                                         <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                             <TextBlock Text="{Binding Title}"
+                                                       FontSize="{x:Static services:AppTypography.BodySize}"
+                                                       FontWeight="{x:Static services:AppTypography.NormalWeight}"
                                                        TextTrimming="CharacterEllipsis"
                                                        TextWrapping="NoWrap"
                                                        Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
                                         </StackPanel>
+                                        <Border x:Name="TruncationBadge"
+                                                Grid.Column="2"
+                                                Style="{StaticResource TruncationBadge}">
+                                            <TextBlock Text="{loc:Text Key=Common.Truncated}" VerticalAlignment="Center" />
+                                        </Border>
                                     </Grid>
-                                </Button>
+                                </controls:PointerHistoryRowButton>
                             </StackPanel>
                         </DataTemplate>
                     </ListBox.ItemTemplate>
@@ -290,7 +271,8 @@
                         BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
                         Padding="10,5">
                     <TextBlock x:Name="FooterText"
-                               FontSize="11"
+                               FontSize="{x:Static services:AppTypography.MetadataSize}"
+                               FontWeight="{x:Static services:AppTypography.NormalWeight}"
                                Foreground="{DynamicResource TextFillColorTertiaryBrush}" />
                 </Border>
             </Grid>

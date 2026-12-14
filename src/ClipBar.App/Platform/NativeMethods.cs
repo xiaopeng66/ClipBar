@@ -43,6 +43,13 @@ internal static class NativeMethods
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetShellWindow();
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool GetWindowRect(IntPtr hwnd, out WindowRect rect);
 
     [DllImport("user32.dll")]
@@ -78,28 +85,31 @@ internal static class NativeMethods
     /// True when the point sits on an in-place rename edit: an Edit control whose ancestor chain
     /// reaches a <c>SysListView32</c> (the desktop's icon view and Explorer's details view both
     /// host their rename box this way). Clicks there belong to the user's rename session, not to
-    /// "outside".
+    /// "outside". The Edit must actually be observed in the chain: a plain click on the list view
+    /// itself is not a rename session (F-039).
     /// </summary>
     public static bool IsInPlaceRenameEdit(int x, int y)
+        => IsInPlaceRenameChain(WindowFromPoint(new Point(x, y)), ClassNameOf, hit => GetAncestor(hit, GetAncestorParent));
+
+    /// <summary>Pure chain classifier for <see cref="IsInPlaceRenameEdit"/>; unit-testable without a desktop.</summary>
+    internal static bool IsInPlaceRenameChain(IntPtr hit, Func<IntPtr, string> classNameOf, Func<IntPtr, IntPtr> parentOf)
     {
-        var hit = WindowFromPoint(new Point(x, y));
+        var sawEdit = false;
         for (var hop = 0; hop < 6 && hit != IntPtr.Zero; hop++)
         {
-            var className = ClassNameOf(hit);
+            var className = classNameOf(hit);
             if (className is "SysListView32" or "DirectUIHWND")
             {
-                return true;
+                return sawEdit;
             }
 
-            // The Edit is a direct child of the list view on the desktop; Explorer's own windows
-            // reach it through one or two more shells. Climb while it still looks like a shell
-            // chain, and stop at anything unrelated.
             if (className is not ("Edit" or "SHELLDLL_DefView" or "DirectUIHWND" or "CtrlNotifySink"))
             {
                 return false;
             }
 
-            hit = GetAncestor(hit, GetAncestorParent);
+            sawEdit |= className == "Edit";
+            hit = parentOf(hit);
         }
 
         return false;
@@ -119,8 +129,6 @@ internal static class NativeMethods
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
-
-    public const int CwpEdit = 0x0080;
 
     /// <summary>LWA_ALPHA: the layered window's alpha comes from the bAlpha argument.</summary>
     public const uint LwaAlpha = 0x2;
@@ -317,8 +325,10 @@ internal static class NativeMethods
     // ---- Physical placement -----------------------------------------------------------
 
     public const uint SwpNoSize = 0x0001;
+    public const uint SwpNoMove = 0x0002;
     public const uint SwpNoZOrder = 0x0004;
     public const uint SwpNoActivate = 0x0010;
+    public const uint SwpFrameChanged = 0x0020;
 
     /// <summary>
     /// Moves a window using physical pixels. WPF's Left/Top are device-independent and get

@@ -7,6 +7,7 @@ using System.Windows.Threading;
 using ClipBar.App.Platform;
 using ClipBar.Core.Clipboard;
 using ClipBar.Core.Models;
+using ClipBar.Core.Settings;
 using System.IO;
 
 namespace ClipBar.App.Services;
@@ -22,6 +23,7 @@ public sealed class ClipboardMonitor : IDisposable
     private readonly IClipRepository _repository;
     private readonly Func<AppSettings> _settings;
     private readonly Action<ClipItem> _onCaptured;
+    private readonly Func<RetentionPolicySnapshotV1?> _retentionPolicy;
     private readonly HwndSource _source;
     private readonly DispatcherTimer _debounce;
     /// <summary>
@@ -43,11 +45,13 @@ public sealed class ClipboardMonitor : IDisposable
     public ClipboardMonitor(
         IClipRepository repository,
         Func<AppSettings> settings,
-        Action<ClipItem> onCaptured)
+        Action<ClipItem> onCaptured,
+        Func<RetentionPolicySnapshotV1?>? retentionPolicy = null)
     {
         _repository = repository;
         _settings = settings;
         _onCaptured = onCaptured;
+        _retentionPolicy = retentionPolicy ?? (() => null);
 
         var parameters = new HwndSourceParameters("ClipBar.Listener")
         {
@@ -207,19 +211,10 @@ public sealed class ClipboardMonitor : IDisposable
                     }
                 }
 
-                var stored = await _repository.AddOrTouchAsync(item).ConfigureAwait(true);
-
-                // No "delete the superseded image" step here: ImageStore names files after the
-                // content hash, so a duplicate clip resolves to the very same PNG and never writes
-                // a second one. Leftovers from a crash between writing and inserting are collected
-                // by ImageStore.SweepOrphans at startup.
-                var removed = await _repository.TrimAsync(settings.MaxItems).ConfigureAwait(true);
-                foreach (var path in removed)
-                {
-                    ImageStore.TryDelete(path);
-                }
-
-                _onCaptured(stored);
+                await CapturePersistence.PersistUnderGateAsync(_repository, item, settings.MaxItems,
+                    _onCaptured, ex => AppLog.Error("Cleanup after captured clip", ex), settings.UnlimitedHistory,
+                    _retentionPolicy())
+                    .ConfigureAwait(true);
             }
             finally
             {
@@ -327,17 +322,25 @@ public sealed class ClipboardMonitor : IDisposable
         {
             // Same reasoning for text: an unbounded clip (a whole log file) bloats the DB and
             // the list preview. Truncate at a generous cap instead of refusing the clip.
-            var (keptText, truncated) = ApplyTextCap(text);
-            if (truncated)
+            var (keptText, textTruncated) = ApplyTextCap(text);
+            if (textTruncated)
             {
                 AppLog.Write($"剪贴板文本长度 {text.Length} 超过上限 {MaxTextLength}，已截断。");
                 text = keptText;
             }
 
             var html = settings.CaptureHtml ? HtmlFormatHelper.ExtractFragment(GetHtml(data)) : null;
-            if (html is not null && html.Length > MaxTextLength)
+            var htmlTruncated = false;
+            if (html is not null)
             {
-                html = ApplyTextCap(html).Text;
+                var htmlCap = ApplyTextCap(html);
+                htmlTruncated = htmlCap.Truncated;
+                if (htmlTruncated)
+                {
+                    AppLog.Write($"剪贴板 HTML 长度 {html.Length} 超过上限 {MaxTextLength}，已截断。");
+                }
+
+                html = htmlCap.Text;
             }
 
             var item = new ClipItem
@@ -345,6 +348,8 @@ public sealed class ClipboardMonitor : IDisposable
                 Kind = ClipKind.Text,
                 Text = text,
                 Html = html,
+                Truncation = (textTruncated ? ClipTruncation.Text : ClipTruncation.None)
+                    | (htmlTruncated ? ClipTruncation.Html : ClipTruncation.None),
                 SourceApp = sourceProcess,
                 CreatedAt = now,
                 SizeBytes = System.Text.Encoding.UTF8.GetByteCount(text),
@@ -481,31 +486,33 @@ public sealed class ClipboardMonitor : IDisposable
         => ClipboardPathPolicy.IsNetworkPath(path);
 
     /// <summary>
-    /// Size of one path in a file-list clip, or 0 when it cannot be read. Must never throw: the
-    /// caller sums this over the whole selection, so anything escaping here would abort the sum and
-    /// be swallowed by <c>CaptureAsync</c>'s outer catch, losing the entire clip instead of one
-    /// size field.
-    /// <para>
-    /// Measured (not assumed): <see cref="File.Exists"/> never throws — it returns false for an
-    /// empty string, an embedded NUL, a bare device prefix, a nonexistent drive and a null argument.
-    /// So <c>new FileInfo(...)</c> is only reached for a path that existed a moment ago, and the
-    /// hostile-payload case is unreachable. <see cref="IOException"/> (which already covers
-    /// <see cref="FileNotFoundException"/> and <see cref="PathTooLongException"/>) is the reachable
-    /// one; the other two catches are belt-and-braces for the narrow window where the file is
-    /// deleted or its ACL changes between the check and the read.
-    /// </para>
-    /// Public so this rule is testable without a live clipboard.
+    /// Size of one path in a file-list clip, or 0 when its locality or size cannot be established.
+    /// The caller sums this over the selection, so failures must not escape and discard the whole
+    /// file-list clip. A fixed local volume and every existing path component are validated before
+    /// the target is passed to <see cref="File.Exists"/> or <see cref="FileInfo.Length"/>.
+    /// Public so the rule is testable without a live clipboard.
     /// </summary>
     public static long SafeFileSize(string path)
-    {
-        if (IsNetworkPath(path))
-        {
-            return 0;
-        }
+        => SafeFileSize(
+            path,
+            ClipboardPathPolicy.IsKnownLocalPath,
+            File.Exists,
+            static candidate => new FileInfo(candidate).Length);
 
+    internal static long SafeFileSize(
+        string path,
+        Func<string, bool> isKnownLocal,
+        Func<string, bool> fileExists,
+        Func<string, long> getLength)
+    {
         try
         {
-            return File.Exists(path) ? new FileInfo(path).Length : 0;
+            if (!isKnownLocal(path))
+            {
+                return 0;
+            }
+
+            return fileExists(path) ? getLength(path) : 0;
         }
         catch (IOException)
         {

@@ -13,7 +13,7 @@
   #error Pass /DSourceIcon=<path to app.ico> to ISCC.
 #endif
 #ifndef MyVersion
-  #define MyVersion "1.1.1"
+  #define MyVersion "1.2.0"
 #endif
 
 [Setup]
@@ -21,6 +21,8 @@ AppId={{9F1C2E47-6B3A-4C58-9E2D-7B4A1F8C5D30}
 AppName=ClipBar
 AppVersion={#MyVersion}
 AppVerName=ClipBar {#MyVersion}
+VersionInfoVersion={#MyVersion}.0
+VersionInfoProductVersion={#MyVersion}.0
 AppPublisher=ClipBar contributors
 AppPublisherURL=https://clipbar.us.ci
 AppSupportURL=https://clipbar.us.ci
@@ -45,7 +47,7 @@ RestartApplications=no
 AllowNoIcons=yes
 
 [Languages]
-Name: "chinesesimplified"; MessagesFile: "{#SourcePath}\installer\ChineseSimplified.isl"
+Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl,{#SourcePath}\installer\ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
@@ -58,7 +60,7 @@ Source: "{#SourceIcon}"; DestDir: "{app}"; DestName: "ClipBar.ico"; Flags: ignor
 
 [Icons]
 Name: "{group}\ClipBar"; Filename: "{app}\ClipBar.exe"; WorkingDir: "{app}"
-Name: "{group}\卸载 ClipBar"; Filename: "{uninstallexe}"
+Name: "{group}\{cm:UninstallProgram,ClipBar}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\ClipBar"; Filename: "{app}\ClipBar.exe"; Tasks: desktopicon
 
 [Registry]
@@ -73,5 +75,8 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\ClipBar.exe"; Description: "{cm:LaunchProgram,ClipBar}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-; Only the install directory; %LOCALAPPDATA%\ClipBar stays untouched by design.
-Type: filesandordirs; Name: "{app}"
+; The uninstaller already removes every file it installed. Do not recurse through {app}:
+; a portable.marker beside the installed exe puts live history in {app}\data, and a recursive
+; delete destroyed it together with any other file the user kept there (F-001). Remove the
+; folder only when nothing else remains.
+Type: dirifempty; Name: "{app}"

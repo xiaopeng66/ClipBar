@@ -49,13 +49,18 @@ public static class ThemeService
         ("ControlStrongFillColorDefaultBrush", Color.FromRgb(0x00, 0x5F, 0xB9)),
         ("SubtleFillColorSecondaryBrush", Color.FromRgb(0xEC, 0xF4, 0xFE)),
         ("SubtleFillColorTertiaryBrush", Color.FromRgb(0xE0, 0xEE, 0xFF)),
+        // Menu rows need a clearer state than the quiet fill used by small action buttons.
+        ("TrayMenuHoverBrush", Color.FromRgb(0xCC, 0xE2, 0xFF)),
+        ("TrayMenuPressedBrush", Color.FromRgb(0xB5, 0xD4, 0xFA)),
+        ("TrayMenuHighlightForegroundBrush", Color.FromRgb(0x14, 0x26, 0x3D)),
 
         // Deep navy carries small text; the vivid blue is reserved for accents and artwork.
         ("TextFillColorPrimaryBrush", Color.FromRgb(0x14, 0x26, 0x3D)),
         ("TextFillColorSecondaryBrush", Color.FromRgb(0x2D, 0x44, 0x5D)),
         ("TextFillColorTertiaryBrush", Color.FromRgb(0x3E, 0x56, 0x70)),
         ("TextPlaceholderColorBrush", Color.FromRgb(0x42, 0x5A, 0x74)),
-        ("TextFillColorDisabledBrush", Color.FromRgb(0x6C, 0x7E, 0x92)),
+        ("TextFillColorDisabledBrush", Color.FromRgb(0x5F, 0x71, 0x86)),
+        ("DestructiveActionForegroundBrush", Color.FromRgb(0xA4, 0x26, 0x2C)),
 
         // Filled controls use the darker brand blue so white labels remain legible.
         ("SystemAccentColorBrush", Color.FromRgb(0x0A, 0x83, 0xF2)),
@@ -80,15 +85,27 @@ public static class ThemeService
         // Semantic brushes shared by the custom history card templates.
         ("BrandBrush", Color.FromRgb(0x0A, 0x83, 0xF2)),
         ("BrandStrongBrush", Color.FromRgb(0x00, 0x5F, 0xB9)),
+        ("PanelPinCheckedBackgroundBrush", Color.FromRgb(0x00, 0x5F, 0xB9)),
+        ("PanelPinCheckedHoverBrush", Color.FromRgb(0x00, 0x52, 0xA2)),
+        ("PanelPinCheckedPressedBrush", Color.FromRgb(0x00, 0x48, 0x8D)),
+        ("PanelPinCheckedForegroundBrush", Color.FromRgb(0xFF, 0xFF, 0xFF)),
         ("HistoryCardBrush", Color.FromRgb(0xFF, 0xFF, 0xFF)),
         ("HistoryCardBorderBrush", Color.FromRgb(0xE1, 0xEA, 0xF4)),
         ("HistoryHoverBrush", Color.FromRgb(0xEF, 0xF6, 0xFF)),
         ("HistorySelectedBrush", Color.FromRgb(0xE4, 0xF1, 0xFF)),
         ("HistorySelectedBorderBrush", Color.FromRgb(0x83, 0xBD, 0xF3)),
         ("HistoryFocusBrush", Color.FromRgb(0x00, 0x5F, 0xB9)),
+        ("HistorySelectedBadgeForegroundBrush", Color.FromRgb(0xE4, 0xF1, 0xFF)),
         ("TextBadgeBrush", Color.FromRgb(0xE8, 0xF2, 0xFF)),
         ("ImageBadgeBrush", Color.FromRgb(0xE3, 0xF5, 0xF1)),
         ("FileBadgeBrush", Color.FromRgb(0xFF, 0xF3, 0xD8)),
+        ("TextBadgeForegroundBrush", Color.FromRgb(0x12, 0x3C, 0x64)),
+        ("ImageBadgeForegroundBrush", Color.FromRgb(0x15, 0x5B, 0x4F)),
+        ("FileBadgeForegroundBrush", Color.FromRgb(0x6A, 0x4B, 0x10)),
+        ("TypeBadgeBorderBrush", Color.FromRgb(0x3E, 0x56, 0x70)),
+        ("TypeBadgeActiveBorderBrush", Color.FromRgb(0x00, 0x5F, 0xB9)),
+        ("PreviewSurfaceBrush", Color.FromRgb(0xFF, 0xFF, 0xFF)),
+        ("PreviewBorderBrush", Color.FromRgb(0x3E, 0x56, 0x70)),
     ];
 
     /// <summary>Dark counterparts to the shared semantic palette, with readable pale text.</summary>
@@ -106,12 +123,16 @@ public static class ThemeService
         ("ControlStrongFillColorDefaultBrush", Color.FromRgb(0x7D, 0xBB, 0xFF)),
         ("SubtleFillColorSecondaryBrush", Color.FromRgb(0x1C, 0x3B, 0x5A)),
         ("SubtleFillColorTertiaryBrush", Color.FromRgb(0x24, 0x48, 0x6A)),
+        ("TrayMenuHoverBrush", Color.FromRgb(0x28, 0x53, 0x79)),
+        ("TrayMenuPressedBrush", Color.FromRgb(0x36, 0x6A, 0x98)),
+        ("TrayMenuHighlightForegroundBrush", Color.FromRgb(0xF5, 0xF8, 0xFC)),
 
         ("TextFillColorPrimaryBrush", Color.FromRgb(0xF5, 0xF8, 0xFC)),
         ("TextFillColorSecondaryBrush", Color.FromRgb(0xDC, 0xE8, 0xF6)),
         ("TextFillColorTertiaryBrush", Color.FromRgb(0xC1, 0xD2, 0xE5)),
         ("TextPlaceholderColorBrush", Color.FromRgb(0xBD, 0xCE, 0xE2)),
-        ("TextFillColorDisabledBrush", Color.FromRgb(0x89, 0x9B, 0xB0)),
+        ("TextFillColorDisabledBrush", Color.FromRgb(0x9E, 0xAC, 0xC0)),
+        ("DestructiveActionForegroundBrush", Color.FromRgb(0xFF, 0x99, 0xA4)),
 
         ("SystemAccentColorBrush", Color.FromRgb(0x70, 0xB9, 0xFF)),
         ("AccentFillColorDefaultBrush", Color.FromRgb(0x00, 0x5F, 0xB9)),
@@ -134,15 +155,27 @@ public static class ThemeService
 
         ("BrandBrush", Color.FromRgb(0x70, 0xB9, 0xFF)),
         ("BrandStrongBrush", Color.FromRgb(0x80, 0xBD, 0xFF)),
+        ("PanelPinCheckedBackgroundBrush", Color.FromRgb(0x80, 0xBD, 0xFF)),
+        ("PanelPinCheckedHoverBrush", Color.FromRgb(0x99, 0xCA, 0xFF)),
+        ("PanelPinCheckedPressedBrush", Color.FromRgb(0x66, 0xAD, 0xFF)),
+        ("PanelPinCheckedForegroundBrush", Color.FromRgb(0x10, 0x24, 0x3D)),
         ("HistoryCardBrush", Color.FromRgb(0x1B, 0x33, 0x4E)),
         ("HistoryCardBorderBrush", Color.FromRgb(0x2B, 0x45, 0x60)),
         ("HistoryHoverBrush", Color.FromRgb(0x20, 0x3F, 0x60)),
         ("HistorySelectedBrush", Color.FromRgb(0x1F, 0x45, 0x69)),
         ("HistorySelectedBorderBrush", Color.FromRgb(0x66, 0xAD, 0xF2)),
         ("HistoryFocusBrush", Color.FromRgb(0x80, 0xBD, 0xFF)),
+        ("HistorySelectedBadgeForegroundBrush", Color.FromRgb(0x1F, 0x45, 0x69)),
         ("TextBadgeBrush", Color.FromRgb(0x1E, 0x3D, 0x5B)),
         ("ImageBadgeBrush", Color.FromRgb(0x1D, 0x41, 0x45)),
         ("FileBadgeBrush", Color.FromRgb(0x4B, 0x40, 0x29)),
+        ("TextBadgeForegroundBrush", Color.FromRgb(0xDC, 0xE8, 0xF6)),
+        ("ImageBadgeForegroundBrush", Color.FromRgb(0xBA, 0xF0, 0xDF)),
+        ("FileBadgeForegroundBrush", Color.FromRgb(0xFF, 0xE1, 0xA3)),
+        ("TypeBadgeBorderBrush", Color.FromRgb(0xC1, 0xD2, 0xE5)),
+        ("TypeBadgeActiveBorderBrush", Color.FromRgb(0x80, 0xBD, 0xFF)),
+        ("PreviewSurfaceBrush", Color.FromRgb(0x10, 0x24, 0x3D)),
+        ("PreviewBorderBrush", Color.FromRgb(0xC1, 0xD2, 0xE5)),
     ];
 
     /// <summary>
@@ -341,6 +374,16 @@ public static class ThemeService
             resources["SurfaceLayerOpacity"] = 1.0d;
             resources["BrandBrush"] = SystemColors.HighlightBrush;
             resources["BrandStrongBrush"] = SystemColors.HighlightBrush;
+            resources["AppPrimaryBackgroundBrush"] = SystemColors.HighlightBrush;
+            resources["AppPrimaryHoverBrush"] = SystemColors.HighlightBrush;
+            resources["AppPrimaryHoverBorderBrush"] = SystemColors.HighlightTextBrush;
+            resources["AppPrimaryPressedBrush"] = SystemColors.HighlightBrush;
+            resources["AppPrimaryForegroundBrush"] = SystemColors.HighlightTextBrush;
+            resources["DestructiveActionForegroundBrush"] = SystemColors.WindowTextBrush;
+            resources["PanelPinCheckedBackgroundBrush"] = SystemColors.HighlightBrush;
+            resources["PanelPinCheckedHoverBrush"] = SystemColors.HighlightBrush;
+            resources["PanelPinCheckedPressedBrush"] = SystemColors.HighlightBrush;
+            resources["PanelPinCheckedForegroundBrush"] = SystemColors.HighlightTextBrush;
             resources["LogoBackgroundBrush"] = SystemColors.HighlightBrush;
             resources["LogoForegroundBrush"] = SystemColors.HighlightTextBrush;
             // The title-bar mark keeps the Highlight/HighlightText pairing in high contrast:
@@ -355,9 +398,22 @@ public static class ThemeService
             resources["HistorySelectedBrush"] = SystemColors.WindowBrush;
             resources["HistorySelectedBorderBrush"] = SystemColors.HighlightBrush;
             resources["HistoryFocusBrush"] = SystemColors.HighlightBrush;
+            resources["HistorySelectedBadgeForegroundBrush"] = SystemColors.HighlightTextBrush;
+            resources["TrayMenuHoverBrush"] = SystemColors.HighlightBrush;
+            resources["TrayMenuPressedBrush"] = SystemColors.HighlightBrush;
+            resources["TrayMenuHighlightForegroundBrush"] = SystemColors.HighlightTextBrush;
             resources["TextBadgeBrush"] = SystemColors.ControlBrush;
             resources["ImageBadgeBrush"] = SystemColors.ControlBrush;
             resources["FileBadgeBrush"] = SystemColors.ControlBrush;
+            resources["TextBadgeForegroundBrush"] = SystemColors.ControlTextBrush;
+            resources["ImageBadgeForegroundBrush"] = SystemColors.ControlTextBrush;
+            resources["FileBadgeForegroundBrush"] = SystemColors.ControlTextBrush;
+            resources["TypeBadgeBorderBrush"] = SystemColors.WindowTextBrush;
+            resources["TypeBadgeActiveBorderBrush"] = SystemColors.WindowTextBrush;
+            resources["PreviewSurfaceBrush"] = SystemColors.WindowBrush;
+            resources["PreviewBorderBrush"] = SystemColors.WindowTextBrush;
+            resources["TruncationBadgeBackgroundBrush"] = SystemColors.ControlBrush;
+            resources["TruncationBadgeForegroundBrush"] = SystemColors.ControlTextBrush;
             return;
         }
 
@@ -380,9 +436,21 @@ public static class ThemeService
             resources[key] = new SolidColorBrush(color);
         }
 
+        // Share the normal accent palette without overriding WPF-UI's high-contrast keys.
+        resources["AppPrimaryBackgroundBrush"] = resources["AccentButtonBackground"];
+        resources["AppPrimaryHoverBrush"] = resources["AccentButtonBackgroundPointerOver"];
+        resources["AppPrimaryHoverBorderBrush"] = resources["AccentButtonBackgroundPointerOver"];
+        resources["AppPrimaryPressedBrush"] = resources["AccentButtonBackgroundPressed"];
+        resources["AppPrimaryForegroundBrush"] = resources["AccentButtonForeground"];
+
         // The brand tile is a gradient, not a palette colour entry: re-point it at the frozen
         // artwork gradient so leaving high contrast restores it like every other logo brush.
         resources["LogoTileBrush"] = LogoTile;
+        // Reuse the theme's caution fill without changing other caution controls. Isolated
+        // dictionaries can omit the toolkit resources, in which case the card pair stays readable.
+        resources["TruncationBadgeBackgroundBrush"] = resources["SystemFillColorCautionBackgroundBrush"] as Brush
+            ?? resources["HistoryCardBrush"];
+        resources["TruncationBadgeForegroundBrush"] = resources["TextFillColorPrimaryBrush"];
     }
 
     /// <summary>

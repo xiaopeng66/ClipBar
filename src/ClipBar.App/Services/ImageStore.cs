@@ -321,11 +321,6 @@ public static class ImageStore
                 continue;
             }
 
-            if (referenced.Contains(Path.GetFullPath(file)))
-            {
-                continue;
-            }
-
             try
             {
                 File.Delete(file);
@@ -381,9 +376,20 @@ public static class ImageStore
 
     private static void ThrowIfReparsePointDirectory(string path)
     {
-        if (IsReparsePointDirectory(path))
+        // Checking only the leaf let a junction higher up redirect the write outside the profile;
+        // the release coordinator already walked ancestors, storage did not (F-051).
+        var chain = new Stack<string>();
+        for (var current = Path.GetFullPath(path); !string.IsNullOrEmpty(current); current = Path.GetDirectoryName(current))
         {
-            throw new IOException("Image storage directories cannot be reparse points.");
+            chain.Push(current);
+        }
+
+        foreach (var component in chain)
+        {
+            if (IsReparsePointDirectory(component))
+            {
+                throw new IOException("Image storage directories cannot be reparse points.");
+            }
         }
     }
 

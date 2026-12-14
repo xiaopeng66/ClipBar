@@ -1,8 +1,10 @@
 ﻿using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using System.IO;
 using System.ComponentModel;
 using System.Windows.Data;
 using ClipBar.App.Services;
+using ClipBar.App.Localization;
 using ClipBar.Core.Clipboard;
 using ClipBar.Core.Models;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -19,11 +21,17 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly Action<Exception> _refreshFailed;
     private readonly Action<Exception> _mutationFailed;
     private readonly Action<string> _log;
-    private readonly IImageTrashOperations _imageTrash;
+    private readonly ImageReleaseCoordinator _images;
     private readonly SemaphoreSlim _mutationGate = new(1, 1);
-    private CancellationTokenSource? _searchCts;
+    private readonly SemaphoreSlim _queryGate = new(1, 1);
+    private HistoryItems _items = [];
+    private CancellationTokenSource? _refreshCts;
+    private bool _refreshPending;
     private int _refreshVersion;
+
     private int _refreshFailureReported;
+    private int _refreshFailureEpoch;
+    private bool _hasVisibleRefresh;
 
     public MainViewModel(
         IClipRepository repository,
@@ -41,17 +49,38 @@ public sealed partial class MainViewModel : ObservableObject
         _settingsRequested = settingsRequested;
         _refreshFailed = refreshFailed ?? (_ => { });
         _mutationFailed = mutationFailed ?? (_ => { });
-        _imageTrash = imageTrash ?? ImageTrashOperations.Instance;
+        _images = imageTrash is null ? ImageReleaseCoordinator.For(repository) : new ImageReleaseCoordinator(repository, imageTrash);
         _log = log ?? AppLog.Write;
         _hotkeyText = settings().Hotkey;
 
         ItemsView = CollectionViewSource.GetDefaultView(Items);
-        ItemsView.GroupDescriptions.Add(new PropertyGroupDescription(nameof(ClipItemViewModel.GroupLabel)));
-        ItemsView.SortDescriptions.Add(new SortDescription(nameof(ClipItemViewModel.IsPinned), ListSortDirection.Descending));
-        ItemsView.SortDescriptions.Add(new SortDescription(nameof(ClipItemViewModel.UpdatedAt), ListSortDirection.Descending));
+        ItemsView.GroupDescriptions.Add(new HistoryGroupDescription());
     }
 
-    public ObservableCollection<ClipItemViewModel> Items { get; } = [];
+    public ObservableCollection<ClipItemViewModel> Items => _items;
+
+    internal event EventHandler? HistoryChanged;
+
+    private sealed class HistoryItems : ObservableCollection<ClipItemViewModel>
+    {
+        public HistoryItems() { }
+        public HistoryItems(IEnumerable<ClipItemViewModel> rows) : base(rows) { }
+
+        public void ReplaceAll(IReadOnlyList<ClipItemViewModel> rows)
+        {
+            CheckReentrancy();
+            Items.Clear();
+            foreach (var row in rows)
+            {
+                Items.Add(row);
+            }
+
+            OnPropertyChanged(new PropertyChangedEventArgs(nameof(Count)));
+            OnPropertyChanged(new PropertyChangedEventArgs("Item[]"));
+            // WPF's grouped ListCollectionView supports Reset, not range Add/Remove events.
+            OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
+        }
+    }
 
     /// <summary>
     /// Image preview size from 设置. Pushed into every row so its layout is decided in the view
@@ -67,6 +96,12 @@ public sealed partial class MainViewModel : ObservableObject
     {
         _imagePreviewMode = ClipBar.Core.Models.AppSettings.CanonicalImagePreview(mode);
 
+        // Retained type views share these rows. Updating the cache also applies settings to
+        // types that are not currently visible; in-flight commits read the current mode.
+        foreach (var item in _rowCache.Values)
+        {
+            item.SetImagePreviewMode(_imagePreviewMode);
+        }
         foreach (var item in Items)
         {
             item.SetImagePreviewMode(_imagePreviewMode);
@@ -75,104 +110,143 @@ public sealed partial class MainViewModel : ObservableObject
 
     public ObservableCollection<FilterOption> Filters { get; } =
     [
-        new("全部", ClipFilter.All),
-        new("文本", ClipFilter.Text),
-        new("图片", ClipFilter.Image),
-        new("文件", ClipFilter.Files),
+        new(L.Get("History.Filter.All"), ClipFilter.All),
+        new(L.Get("History.Filter.Text"), ClipFilter.Text),
+        new(L.Get("History.Filter.Image"), ClipFilter.Image),
+        new(L.Get("History.Filter.Files"), ClipFilter.Files),
     ];
 
-    /// <summary>Source-app dropdown, rebuilt from the current result set.</summary>
-    public ObservableCollection<string> SourceOptions { get; } = ["全部来源"];
+    public const string SourceAllId = HistorySource.All;
+    public const string SourceUnknownId = HistorySource.Unknown;
+
+    /// <summary>Display labels never participate in source-filter identity.</summary>
+    public ObservableCollection<SourceOption> SourceOptions { get; } = [new(SourceAllId, L.Get("Source.All"))];
 
     [ObservableProperty]
-    private string _selectedSource = "全部来源";
+    private string _selectedSource = SourceAllId;
 
     private bool _updatingSources;
 
-    /// <summary>True while a specific source is selected (drives the filter button's accent dot).</summary>
-    public bool IsSourceFiltered => !string.Equals(SelectedSource, "全部来源", StringComparison.Ordinal);
+    public bool IsSourceFiltered => !string.IsNullOrEmpty(SelectedSource) && SelectedSource != SourceAllId;
+
+    public string SelectedSourceLabel => SourceOptions.FirstOrDefault(option => option.Id == SelectedSource)?.Label
+        ?? SourceLabelForIdentity(SelectedSource);
 
     partial void OnSelectedSourceChanged(string value)
     {
         OnPropertyChanged(nameof(IsSourceFiltered));
-        if (!_updatingSources)
-        {
-            FireAndForget(RefreshAsync());
-        }
+        OnPropertyChanged(nameof(SelectedSourceLabel));
+        if (!_updatingSources) FireAndForget(() => RefreshCoreAsync(debounce: false, invalidate: false));
     }
+
+    public static string SourceIdentity(ClipItem item) => HistorySource.GetIdentity(item.SourceApp);
 
     /// <summary>Source-app display name, matching the subtitle's capitalisation.</summary>
     public static string SourceDisplayName(ClipItem item)
-    {
-        var name = string.IsNullOrWhiteSpace(item.SourceApp)
-            ? "未知来源"
-            : Path.GetFileNameWithoutExtension(item.SourceApp);
-        return name.Length > 0 ? char.ToUpperInvariant(name[0]) + name[1..] : name;
-    }
+        => FormatSourceName(HistorySource.NormalizeName(item.SourceApp), L.Get("Source.Unknown"));
+
+    private static string FormatSourceName(string? name, string unknown)
+        => name is null ? unknown : char.ToUpperInvariant(name[0]) + name[1..];
+
+    private static string SourceLabelForIdentity(string? id)
+        => string.IsNullOrEmpty(id) || id == SourceAllId ? L.Get("Source.All")
+            : id == SourceUnknownId ? L.Get("Source.Unknown")
+            : id.StartsWith("app:", StringComparison.Ordinal) ? id[4..] : id;
 
     public static bool MatchesSourceFilter(ClipItem item, string? selected)
-        => string.IsNullOrWhiteSpace(selected)
-            || selected == "全部来源"
-            || string.Equals(SourceDisplayName(item), selected, StringComparison.OrdinalIgnoreCase);
+        => string.IsNullOrEmpty(selected) || selected == SourceAllId
+            || string.Equals(SourceIdentity(item), selected, StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Rebuilds the dropdown from the unfiltered result set, keeping the selection.</summary>
-    private void UpdateSourceOptions(IReadOnlyList<ClipItem> results)
+    public ObservableCollection<CollectionOption> CollectionOptions { get; } = [new(null, L.Get("Favorites.All"), 0)];
+
+    [ObservableProperty]
+    private string? _selectedCollectionId;
+
+    [ObservableProperty]
+    private int _collectionTotalCount;
+
+    public int CollectionMatchCount => Items.Count;
+    public bool IsCollectionFiltered => SelectedCollectionId is not null;
+    public string SelectedCollectionLabel => CollectionOptions.FirstOrDefault(option => option.Id == SelectedCollectionId)?.Label
+        ?? L.Get("Favorites.All");
+    public string CollectionFilterTooltip => L.Format("Favorites.FilterTooltip", SelectedCollectionLabel, CollectionTotalCount, CollectionMatchCount);
+
+    internal IClipRepository Repository => _repository;
+
+    partial void OnSelectedCollectionIdChanged(string? value)
     {
-        var names = results
-            .Select(SourceDisplayName)
-            .Where(x => !string.IsNullOrWhiteSpace(x))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(x => x, StringComparer.CurrentCultureIgnoreCase)
-            .ToList();
-
-        names.Insert(0, "全部来源");
-        if (SourceOptions.SequenceEqual(names, StringComparer.Ordinal))
-        {
-            return;
-        }
-
-        _updatingSources = true;
-        try
-        {
-            // Clear() pushes SelectedItem=null through the two-way binding, so the previous value
-            // must be captured first and restored afterwards — otherwise the combo box renders
-            // blank on the very first refresh.
-            var previous = SelectedSource;
-
-            SourceOptions.Clear();
-            foreach (var name in names)
-            {
-                SourceOptions.Add(name);
-            }
-
-            // Keep the current selection even when the filtered result set no longer contains it
-            // (e.g. switching the type filter): silently resetting looked like the filter broke.
-            if (!string.IsNullOrWhiteSpace(previous) && !SourceOptions.Contains(previous))
-            {
-                SourceOptions.Add(previous);
-            }
-
-            SelectedSource = string.IsNullOrWhiteSpace(previous) ? "全部来源" : previous;
-        }
-        finally
-        {
-            _updatingSources = false;
-        }
+        OnPropertyChanged(nameof(IsCollectionFiltered));
+        OnPropertyChanged(nameof(SelectedCollectionLabel));
+        OnPropertyChanged(nameof(CollectionFilterTooltip));
+        FireAndForget(() => RefreshCoreAsync(debounce: false, invalidate: false));
     }
 
-    public ICollectionView ItemsView { get; }
+    partial void OnCollectionTotalCountChanged(int value) => OnPropertyChanged(nameof(CollectionFilterTooltip));
+
+    private void UpdateCollectionOptions(IReadOnlyList<ClipCollection> collections, int total)
+    {
+        var desired = new List<CollectionOption> { new(null, L.Get("Favorites.All"), total) };
+        desired.AddRange(collections.Select(collection => new CollectionOption(collection.Id, collection.Name, collection.ItemCount)));
+        if (!CollectionOptions.SequenceEqual(desired))
+        {
+            CollectionOptions.Clear();
+            foreach (var option in desired) CollectionOptions.Add(option);
+        }
+        if (SelectedCollectionId is not null && !collections.Any(collection => collection.Id == SelectedCollectionId))
+        {
+            // Deleting a folder leaves its content in history. Only this scope falls back;
+            // source, search, type and explicit selection continue through the normal refresh.
+            SelectedCollectionId = null;
+        }
+        CollectionTotalCount = CollectionOptions.FirstOrDefault(option => option.Id == SelectedCollectionId)?.ItemCount ?? total;
+        OnPropertyChanged(nameof(SelectedCollectionLabel));
+        OnPropertyChanged(nameof(CollectionFilterTooltip));
+    }
+
+    public ICollectionView ItemsView { get; private set; }
 
     [ObservableProperty]
     private string _searchText = string.Empty;
 
-    [ObservableProperty]
     private ClipFilter _selectedFilter = ClipFilter.All;
+
+    public ClipFilter SelectedFilter
+    {
+        get => _selectedFilter;
+        set => SetSelectedFilter(value, yieldToInput: false);
+    }
+
+    private void SetSelectedFilter(ClipFilter value, bool yieldToInput)
+    {
+        if (_selectedFilter == value)
+        {
+            if (FilterSwitchTiming.For(this) is { } timing)
+                timing.Record(FilterSwitchTimingStage.SameFilterNoOp, value, generation: _refreshVersion);
+            return;
+        }
+        OnPropertyChanging(nameof(SelectedFilter));
+        _selectedFilter = value;
+        FireAndForget(() => RefreshCoreAsync(debounce: false, invalidate: false,
+            notifyFilterChanged: true, yieldToInput: yieldToInput));
+    }
 
     [ObservableProperty]
     private ClipItemViewModel? _selectedItem;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HistoryEmptyText), nameof(ShowHistoryEmptyHints), nameof(IsHistoryEmptyStateVisible))]
     private bool _isEmpty;
+
+    /// <summary>Only the successfully published, current history scope may explain an empty list.</summary>
+    public bool IsHistoryEmptyStateVisible => IsEmpty && CanInteractWithHistory;
+
+    private bool HasHistoryFilter => SelectedFilter != ClipFilter.All || !string.IsNullOrWhiteSpace(SearchText)
+        || IsSourceFiltered || IsCollectionFiltered;
+
+    public bool ShowHistoryEmptyHints => IsHistoryEmptyStateVisible && !HasHistoryFilter;
+
+    public string HistoryEmptyText => !IsHistoryEmptyStateVisible ? string.Empty
+        : L.Get(HasHistoryFilter ? "Main.NoMatches" : "Main.EmptyHistory");
 
     /// <summary>Inline "已删除 · 撤销" bar inside the panel (replaces the separate toast window).</summary>
     [ObservableProperty]
@@ -181,37 +255,52 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private string _undoMessage = string.Empty;
 
-    private sealed record PendingUndo(ClipItem Snapshot, string? TrashPath, bool ImageAtOriginalPath);
+    private sealed record PendingUndo(ClipItem Snapshot, ImageUndoLease? ImageLease)
+    {
+        public int ExpiryPauseDepth { get; set; }
+    }
 
     private PendingUndo? _pendingUndo;
     private CancellationTokenSource? _undoCts;
 
     [ObservableProperty]
-    private string _countText = "0 项";
+    private string _countText = L.Format("History.Count", 0);
 
     [ObservableProperty]
     private string _hotkeyText;
 
     partial void OnSearchTextChanged(string value)
     {
-        FireAndForget(RefreshDebouncedAsync());
+        FireAndForget(RefreshDebouncedAsync);
     }
 
-    partial void OnSelectedFilterChanged(ClipFilter value)
-    {
-        FireAndForget(RefreshAsync());
-    }
-
-    /// <summary>
-    /// Applies a filter chip. The chips are ordinary buttons (same WPF-UI template as the
-    /// settings window), so the selection is a command instead of a ListBox selection.
-    /// </summary>
+    /// <summary>Programmatic selection retains the synchronous fresh-snapshot contract.</summary>
     [RelayCommand]
     private void SelectFilter(FilterOption? option)
     {
         if (option is not null)
         {
             SelectedFilter = option.Value;
+        }
+    }
+
+    /// <summary>Chip feedback is immediate; queued input may supersede its page work.</summary>
+    [RelayCommand]
+    private void SelectFilterFromInput(FilterOption? option)
+    {
+        var timing = FilterSwitchTiming.For(this);
+        var started = timing?.Now() ?? 0;
+        var filter = option?.Value ?? SelectedFilter;
+        var generation = _refreshVersion;
+        timing?.Record(FilterSwitchTimingStage.CommandEnter, filter, generation: generation);
+        try
+        {
+            if (option is not null) SetSelectedFilter(option.Value, yieldToInput: true);
+        }
+        finally
+        {
+            timing?.Record(FilterSwitchTimingStage.CommandExit, filter, generation: generation,
+                durationTicks: timing.DurationSince(started));
         }
     }
 
@@ -230,19 +319,22 @@ public sealed partial class MainViewModel : ObservableObject
     /// Reports at most once per failure streak so a persistently broken database does not write a
     /// log line and raise a dialog on every keystroke; the flag resets on the next success.
     /// </summary>
-    private void FireAndForget(Task work)
+    private void FireAndForget(Func<Task> work)
     {
-        _ = ObserveAsync(work);
+        _ = ObserveAsync(work, Volatile.Read(ref _refreshFailureEpoch));
     }
 
     /// <summary>
-    /// Refreshes without blocking the caller, reporting (not swallowing) a failure. The panel
-    /// calls this on every show and after every captured clip, so it must never take the UI down
-    /// or fail silently.
+    /// Marks captured data dirty without cancelling work for the same user intent. At most one
+    /// follow-up refresh is retained; filter/search changes still supersede the running request.
     /// </summary>
-    public void RefreshInBackground() => FireAndForget(RefreshAsync());
+    public void RefreshInBackground()
+    {
+        _refreshPending = true;
+        if (_refreshCts is null) FireAndForget(() => RefreshAsync());
+    }
 
-    private Task? _initialLoad;
+    private TaskCompletionSource? _initialLoad;
 
     /// <summary>
     /// Single-flight first load: startup, the hotkey, the tray and <c>--show</c> all await the
@@ -255,15 +347,15 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (_initialLoad is { } load)
         {
-            return load;
+            return load.Task;
         }
 
-        var completion = InitialLoadAsync();
-        _initialLoad = completion;
-        return completion;
+        _initialLoad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = InitialLoadAsync(Volatile.Read(ref _refreshFailureEpoch));
+        return _initialLoad.Task;
     }
 
-    private async Task InitialLoadAsync()
+    private async Task InitialLoadAsync(int reportEpoch)
     {
         try
         {
@@ -271,37 +363,32 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            // Same contract as ObserveAsync: report once per failure streak, never crash.
-            // Startup reports while the panel is still hidden, so the report is log-only —
-            // re-arm the streak, or the first failure the user could actually SEE (right
-            // after they open the panel) stays suppressed too and the list looks empty with
-            // no explanation (R13-F-01).
-            _refreshFailed(ex);
-            Volatile.Write(ref _refreshFailureReported, 0);
-        }
-        finally
-        {
-            // The gate stays open permanently; IsEmpty/CountText carry the resulting state.
+            if (reportEpoch != Volatile.Read(ref _refreshFailureEpoch)) return;
+            // Hidden startup reports are log-only. A callback may open the panel, so do not
+            // re-arm a newer visible epoch after returning from it.
+            WithUndoExpiryPaused(() => _refreshFailed(ex));
+            if (reportEpoch == Volatile.Read(ref _refreshFailureEpoch))
+                Volatile.Write(ref _refreshFailureReported, 0);
         }
     }
 
-    private async Task ObserveAsync(Task work)
+    private async Task ObserveAsync(Func<Task> work, int reportEpoch)
     {
         try
         {
-            await work.ConfigureAwait(true);
+            await work().ConfigureAwait(true);
         }
         catch (OperationCanceledException)
         {
-            // A superseded search cancels its own delay; that is not a failure. It must also not
-            // count as a success: RefreshDebouncedAsync swallows its own cancellation, so re-arming
-            // the reporter here would let the next keystroke report a second time for one outage.
+            // A cancelled search is not a failure or a successful query. Only a current,
+            // readable result re-arms the failure reporter.
         }
         catch (Exception ex)
         {
-            if (Interlocked.Exchange(ref _refreshFailureReported, 1) == 0)
+            if (reportEpoch == Volatile.Read(ref _refreshFailureEpoch)
+                && Interlocked.Exchange(ref _refreshFailureReported, 1) == 0)
             {
-                _refreshFailed(ex);
+                WithUndoExpiryPaused(() => _refreshFailed(ex));
             }
         }
     }
@@ -314,133 +401,16 @@ public sealed partial class MainViewModel : ObservableObject
         HotkeyText = hotkey;
     }
 
-    public async Task RefreshAsync(CancellationToken cancellationToken = default)
-    {
-        var version = Interlocked.Increment(ref _refreshVersion);
-        // The limit is the non-pinned budget from settings; the repository adds pinned rows on
-        // top. The old hardcoded 500 silently hid everything past it once the user raised
-        // MaxItems above 500 (P-0, docs/IMPROVEMENT-PROPOSALS.md).
-        var results = await _repository
-            .QueryAsync(SelectedFilter, SearchText, _settings().MaxItems, cancellationToken)
-            .ConfigureAwait(true);
+    public Task RefreshAsync(CancellationToken cancellationToken = default)
+        => RefreshCoreAsync(debounce: false, invalidate: true, cancellationToken);
 
-        // The history was readable: re-arm the failure reporter so the next outage is reported
-        // again. This lives here rather than in the observer because callers that await
-        // RefreshAsync directly (pin, delete, clear) bypass the observer entirely.
-        Volatile.Write(ref _refreshFailureReported, 0);
+    private Task RefreshDebouncedAsync() => RefreshCoreAsync(debounce: true, invalidate: false);
 
-        if (version != _refreshVersion || cancellationToken.IsCancellationRequested)
-        {
-            return;
-        }
-
-        var selectedId = SelectedItem?.Id;
-
-        // Diff against what is already on screen instead of Clear() + rebuild. The panel
-        // refreshes on every captured clip and after every search keystroke; rebuilding threw
-        // away 500 view models each time, which also discarded every decoded thumbnail and
-        // reset the list's scroll position. Rows whose Id survives are updated in place.
-        var existing = new Dictionary<string, ClipItemViewModel>(Items.Count, StringComparer.Ordinal);
-        foreach (var item in Items)
-        {
-            existing[item.Id] = item;
-        }
-
-        UpdateSourceOptions(results);
-
-        var desired = new List<ClipItemViewModel>(results.Count);
-        var needsReorder = false;
-        foreach (var model in results)
-        {
-            // The source filter runs over the already-queried rows; the type filter stays in SQL.
-            if (!MatchesSourceFilter(model, SelectedSource))
-            {
-                continue;
-            }
-
-            if (existing.Remove(model.Id, out var reused))
-            {
-                needsReorder |= reused.Update(model);
-                desired.Add(reused);
-            }
-            else
-            {
-                var created = new ClipItemViewModel(model);
-                created.SetImagePreviewMode(_imagePreviewMode);
-                desired.Add(created);
-            }
-        }
-
-        // Whatever is still in `existing` fell out of the result set: deleted, evicted by the
-        // item cap, or filtered out by the current search.
-        if (existing.Count > 0)
-        {
-            foreach (var stale in existing.Values)
-            {
-                Items.Remove(stale);
-            }
-        }
-
-        // Align the collection with the query order using moves only, so the panel keeps the
-        // rows it has and the collection view stays stable.
-        for (var index = 0; index < desired.Count; index++)
-        {
-            if (index < Items.Count && ReferenceEquals(Items[index], desired[index]))
-            {
-                continue;
-            }
-
-            var current = Items.IndexOf(desired[index]);
-            if (current >= 0)
-            {
-                Items.Move(current, index);
-            }
-            else
-            {
-                Items.Insert(index, desired[index]);
-            }
-        }
-
-        // The collection view sorts and groups on IsPinned/UpdatedAt/GroupLabel; when one of
-        // those changed in place it has to re-evaluate. Additions and removals it notices itself.
-        if (needsReorder)
-        {
-            ItemsView.Refresh();
-        }
-
-        IsEmpty = Items.Count == 0;
-        CountText = $"{Items.Count} 项";
-        HotkeyText = _settings().Hotkey;
-
-        // Only restore a selection that already existed. The old "?? Items.FirstOrDefault()"
-        // fallback re-selected the newest row on every refresh (every capture, every show),
-        // which painted a highlight the user never asked for and read as a stuck hover state.
-        // Keyboard use is unaffected: Down selects the first row on demand and Enter with no
-        // selection is a no-op.
-        SelectedItem = selectedId is null ? null : Items.FirstOrDefault(x => x.Id == selectedId);
-    }
-
-    private async Task RefreshDebouncedAsync()
-    {
-        _searchCts?.Cancel();
-        _searchCts?.Dispose();
-        _searchCts = new CancellationTokenSource();
-        var token = _searchCts.Token;
-
-        try
-        {
-            await Task.Delay(120, token).ConfigureAwait(true);
-            await RefreshAsync(token).ConfigureAwait(true);
-        }
-        catch (OperationCanceledException)
-        {
-        }
-    }
-
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanInteractWithHistory))]
     private void PasteSelected()
     {
-        if (SelectedItem is not null)
+        if (CanInteractWithHistory && SelectedItem is not null
+            && ReferenceEquals(FindCurrentItem(SelectedItem.Id), SelectedItem))
         {
             _pasteRequested(SelectedItem.Model);
         }
@@ -449,75 +419,86 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task TogglePinAsync(ClipItemViewModel? item)
     {
-        if (item is null)
+        if (item is null || !CanInteractWithHistory || !ReferenceEquals(FindCurrentItem(item.Id), item))
         {
             return;
         }
 
-        await _repository.SetPinnedAsync(item.Id, !item.IsPinned).ConfigureAwait(true);
-        await RefreshAsync().ConfigureAwait(true);
+        try
+        {
+            await _repository.SetPinnedAsync(item.Id, !item.IsPinned).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            ReportMutationFailure(ex);
+            return;
+        }
+
+        await RefreshAfterMutationAsync().ConfigureAwait(true);
     }
 
     [RelayCommand]
     private async Task DeleteAsync(ClipItemViewModel? item)
     {
-        if (item is null)
+        if (item is null || !CanInteractWithHistory || !ReferenceEquals(FindCurrentItem(item.Id), item))
         {
             return;
         }
 
+        Exception? mutationFailure = null;
+        PendingUndo? undoToStart = null;
+        var refreshAfterRelease = false;
+        var intentVersion = _refreshVersion;
         await _mutationGate.WaitAsync().ConfigureAwait(true);
         await ImageReferenceMutationGate.Semaphore.WaitAsync().ConfigureAwait(true);
         try
         {
-            ClipItem snapshot;
-            string? image;
+            if (intentVersion != _refreshVersion || !CanInteractWithHistory
+                || !ReferenceEquals(FindCurrentItem(item.Id), item)) return;
+            ClipItem? snapshot;
             try
             {
-                var current = await _repository.GetAsync(item.Id).ConfigureAwait(true);
-                if (current is null)
+                // Reading and removing must share the repository's transaction. A separate Get
+                // could preserve stale pin/collection/content metadata while deleting a newer row.
+                snapshot = await _repository.DeleteSnapshotAsync(item.Id).ConfigureAwait(true);
+                if (snapshot is null)
                 {
-                    await RefreshAfterMutationAsync().ConfigureAwait(true);
+                    refreshAfterRelease = true;
                     return;
                 }
-
-                snapshot = current;
-                image = await _repository.DeleteAsync(item.Id).ConfigureAwait(true);
             }
             catch (Exception ex)
             {
                 RenewPendingUndoExpiry();
-                ReportMutationFailure(ex);
+                mutationFailure = ex;
                 return;
             }
 
-            // Replacing the current undo is safe only after this delete has committed. If it
-            // failed, the previous row and its image are still the only recoverable operation.
-            FinalizePendingUndo();
-
-            string? trash = null;
-            try
+            // Acquire first: replacing an undo for the same managed path must never leave a gap
+            // in protection while the old lease is finalized.
+            var lease = snapshot.Kind == ClipKind.Image ? _images.AcquireUndoLeaseUnderGate(snapshot.ImagePath) : null;
+            await FinalizePendingUndoAsync().ConfigureAwait(true);
+            _pendingUndo = undoToStart = new PendingUndo(snapshot, lease);
+            if (lease is not null)
             {
-                trash = _imageTrash.MoveToTrash(image);
-            }
-            catch (Exception ex)
-            {
-                ReportMutationFailure(ex);
+                try { await _images.MoveToTrashUnderGateAsync(lease).ConfigureAwait(true); }
+                catch (Exception ex) { mutationFailure = ex; }
             }
 
-            var imageAtOriginalPath = snapshot.Kind != ClipKind.Image
-                || (!string.IsNullOrWhiteSpace(snapshot.ImagePath) && File.Exists(snapshot.ImagePath));
-            _pendingUndo = new PendingUndo(snapshot, trash, imageAtOriginalPath);
-            UndoMessage = $"已删除「{item.Title}」";
+            UndoMessage = L.Format("Favorites.UndoDeleted", item.Title);
             UndoVisible = true;
-            StartUndoExpiry();
-
-            await RefreshAfterMutationAsync().ConfigureAwait(true);
+            refreshAfterRelease = true;
         }
         finally
         {
             ImageReferenceMutationGate.Semaphore.Release();
             _mutationGate.Release();
+            // Feedback can open a modal window; it must not retain either history gate.
+            if (mutationFailure is not null) ReportMutationFailure(mutationFailure);
+            // Give this deletion its full undo window after feedback. A nested action may
+            // already have consumed or replaced it while the modal message loop was running.
+            if (undoToStart is not null && ReferenceEquals(_pendingUndo, undoToStart)) StartUndoExpiry();
+            if (refreshAfterRelease) await RefreshAfterMutationAsync().ConfigureAwait(true);
         }
     }
 
@@ -525,6 +506,8 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task UndoDeleteAsync()
     {
+        Exception? mutationFailure = null;
+        var refreshAfterRelease = false;
         await _mutationGate.WaitAsync().ConfigureAwait(true);
         await ImageReferenceMutationGate.Semaphore.WaitAsync().ConfigureAwait(true);
         try
@@ -536,101 +519,105 @@ public sealed partial class MainViewModel : ObservableObject
             }
 
             var restoredFromTrash = false;
-            if (pending.TrashPath is { } trashPath)
+            if (pending.Snapshot.Kind == ClipKind.Image)
             {
-                // images/trash/x.png -> images/ (derived, so an isolated test workspace restores
-                // into its own folder instead of the live data directory).
-                var imagesDirectory = Path.GetDirectoryName(Path.GetDirectoryName(trashPath));
-                bool restored;
                 try
                 {
-                    restored = imagesDirectory is not null
-                        && _imageTrash.RestoreFromTrash(trashPath, imagesDirectory);
+                    if (pending.ImageLease is not { } imageLease)
+                    {
+                        throw new IOException("The image file is unavailable; the history row was not restored.");
+                    }
+                    restoredFromTrash = _images.RestoreImageUnderGate(imageLease);
                 }
                 catch (Exception ex)
                 {
                     RenewPendingUndoExpiry();
-                    ReportMutationFailure(ex);
+                    mutationFailure = ex;
                     return;
                 }
-
-                if (!restored)
-                {
-                    RenewPendingUndoExpiry();
-                    ReportMutationFailure(new IOException("The deleted image could not be restored from trash."));
-                    return;
-                }
-                else
-                {
-                    restoredFromTrash = true;
-                    pending = pending with { TrashPath = null, ImageAtOriginalPath = true };
-                    _pendingUndo = pending;
-                }
-            }
-
-            if (pending.Snapshot.Kind == ClipKind.Image
-                && (string.IsNullOrWhiteSpace(pending.Snapshot.ImagePath)
-                    || !pending.ImageAtOriginalPath
-                    || !File.Exists(pending.Snapshot.ImagePath)))
-            {
-                RenewPendingUndoExpiry();
-                ReportMutationFailure(new IOException("The image file is unavailable; the history row was not restored."));
-                return;
             }
 
             try
             {
-                await _repository.AddOrTouchAsync(pending.Snapshot).ConfigureAwait(true);
+                // Restore is insert-only: a recaptured hash or a reused id belongs to its current
+                // resident. Neither case may replay a stale timestamp, pin, folder or content.
+                await _repository.RestoreAsync(pending.Snapshot).ConfigureAwait(true);
             }
             catch (Exception ex)
             {
                 Exception? compensationError = null;
-                if (restoredFromTrash && pending.Snapshot.ImagePath is { } imagePath)
+                if (restoredFromTrash && pending.ImageLease is { } imageLease)
                 {
-                    string? trashAgain = null;
                     try
                     {
-                        trashAgain = _imageTrash.MoveToTrash(imagePath);
+                        // Recheck references even on rollback: the provider may have committed
+                        // before throwing, or another surviving row may now own this path.
+                        await _images.MoveToTrashUnderGateAsync(imageLease).ConfigureAwait(true);
                     }
                     catch (Exception moveBackError)
                     {
                         compensationError = moveBackError;
                     }
-
-                    // A failed compensation must not leave stale metadata that tells the retry
-                    // path to restore a file which is already beside images/.
-                    pending = pending with
-                    {
-                        TrashPath = trashAgain,
-                        ImageAtOriginalPath = trashAgain is null && File.Exists(imagePath),
-                    };
-                    _pendingUndo = pending;
                 }
 
                 RenewPendingUndoExpiry();
-                ReportMutationFailure(compensationError is null
+                mutationFailure = compensationError is null
                     ? ex
-                    : new AggregateException("Undo failed and its image could not be moved back to trash.", ex, compensationError));
+                    : new AggregateException("Undo failed and its image could not be moved back to trash.", ex, compensationError);
                 return;
             }
 
-            FinalizePendingUndo();
-            _log("Undo delete: " + pending.Snapshot.Id);
-            await RefreshAfterMutationAsync().ConfigureAwait(true);
+            await FinalizePendingUndoAsync().ConfigureAwait(true);
+            refreshAfterRelease = true;
+            try { _log("Undo delete: " + pending.Snapshot.Id); }
+            catch { /* Diagnostics cannot suppress a committed restore's notification or refresh. */ }
         }
         finally
         {
             ImageReferenceMutationGate.Semaphore.Release();
             _mutationGate.Release();
+            if (mutationFailure is not null) ReportMutationFailure(mutationFailure);
+            if (refreshAfterRelease) await RefreshAfterMutationAsync().ConfigureAwait(true);
         }
+    }
+
+    private void StopUndoExpiry()
+    {
+        _undoCts?.Cancel();
+        _undoCts?.Dispose();
+        _undoCts = null;
     }
 
     private void StartUndoExpiry()
     {
-        _undoCts?.Cancel();
-        _undoCts?.Dispose();
+        StopUndoExpiry();
+        if (_pendingUndo is not { ExpiryPauseDepth: 0 }) return;
         _undoCts = new CancellationTokenSource();
-        FireAndForget(ExpireUndoAsync(_undoCts.Token));
+        var token = _undoCts.Token;
+        FireAndForget(() => ExpireUndoAsync(token));
+    }
+
+    private void WithUndoExpiryPaused(Action notification)
+    {
+        var pending = _pendingUndo;
+        if (pending is null)
+        {
+            notification();
+            return;
+        }
+
+        pending.ExpiryPauseDepth++;
+        try
+        {
+            StopUndoExpiry();
+            notification();
+        }
+        finally
+        {
+            pending.ExpiryPauseDepth--;
+            // Nested modal loops may report again, consume undo or install a replacement.
+            if (ReferenceEquals(_pendingUndo, pending) && pending.ExpiryPauseDepth == 0) StartUndoExpiry();
+        }
     }
 
     private void RenewPendingUndoExpiry()
@@ -655,59 +642,82 @@ public sealed partial class MainViewModel : ObservableObject
 
         try
         {
-            if (_undoCts is null || _undoCts.Token != token)
+            await ImageReferenceMutationGate.Semaphore.WaitAsync(token).ConfigureAwait(true);
+            try
             {
-                return;
+                if (_undoCts is null || _undoCts.Token != token) return;
+                await FinalizePendingUndoAsync().ConfigureAwait(true);
             }
-
-            FinalizePendingUndo();
+            finally { ImageReferenceMutationGate.Semaphore.Release(); }
         }
-        finally
+        catch (OperationCanceledException)
         {
-            _mutationGate.Release();
+            // A replaced undo may have been waiting behind capture or another mutation.
         }
+        finally { _mutationGate.Release(); }
     }
 
-    /// <summary>Drops the pending undo and its trashed file after a successful replacement operation.</summary>
-    private void FinalizePendingUndo()
+    /// <summary>Caller holds both mutation gates. A committed replacement alone invalidates undo.</summary>
+    private async Task FinalizePendingUndoAsync()
     {
-        _undoCts?.Cancel();
-        _undoCts?.Dispose();
-        _undoCts = null;
+        StopUndoExpiry();
         var pending = _pendingUndo;
         _pendingUndo = null;
         UndoVisible = false;
-
-        if (pending?.TrashPath is { } trashPath)
+        try
         {
-            try
-            {
-                _imageTrash.DeleteTrashEntry(trashPath);
-            }
-            catch (Exception ex)
-            {
-                ReportMutationFailure(ex);
-            }
+            await _images.ReleaseUndoLeaseUnderGateAsync(pending?.ImageLease).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            // The undo lease was consumed; unknown references retain the image for a later sweep.
+            ReportCleanupFailure(ex);
         }
     }
 
     private async Task RefreshAfterMutationAsync()
     {
+        // Full-history readers must not depend on this filtered list query succeeding.
+        // Callers have already released their mutation gates before notifying observers.
+        if (HistoryChanged is { } historyChanged)
+        {
+            foreach (EventHandler observer in historyChanged.GetInvocationList())
+            {
+                try { observer(this, EventArgs.Empty); }
+                catch (Exception ex)
+                {
+                    try { _log("History notification failed after committed mutation: " + ex); }
+                    catch { /* Diagnostics cannot suppress the remaining observers or refresh. */ }
+                }
+            }
+        }
         try
         {
             await RefreshAsync().ConfigureAwait(true);
         }
         catch (Exception ex)
         {
-            _refreshFailed(ex);
+            try { WithUndoExpiryPaused(() => _refreshFailed(ex)); }
+            catch (Exception feedbackError)
+            {
+                // A notification failure cannot reclassify a committed write as a failed mutation.
+                try { _log("Refresh failed after committed mutation: " + ex + "; feedback failed: " + feedbackError); }
+                catch { }
+            }
         }
+    }
+
+    private void ReportCleanupFailure(Exception exception)
+    {
+        try { _log("Image cleanup deferred after committed mutation: " + exception); }
+        catch { /* Cleanup diagnostics cannot suppress the committed mutation's refresh. */ }
     }
 
     private void ReportMutationFailure(Exception exception)
     {
         try
         {
-            _mutationFailed(exception);
+            WithUndoExpiryPaused(() => _mutationFailed(exception));
         }
         catch (Exception reportError)
         {
@@ -755,19 +765,15 @@ public sealed partial class MainViewModel : ObservableObject
             }
 
             // Keep the prior undo available unless the clear actually committed.
-            FinalizePendingUndo();
-            foreach (var image in images)
-            {
-                ImageStore.TryDelete(image);
-            }
-
+            await FinalizePendingUndoAsync().ConfigureAwait(true);
             try
             {
-                await RefreshAsync().ConfigureAwait(true);
+                await _images.ReleaseUnreferencedUnderGateAsync(images).ConfigureAwait(true);
             }
             catch (Exception ex)
             {
-                _refreshFailed(ex);
+                // Unknown references still retain the files, but the database clear succeeded.
+                ReportCleanupFailure(ex);
             }
         }
         finally
@@ -775,6 +781,8 @@ public sealed partial class MainViewModel : ObservableObject
             ImageReferenceMutationGate.Semaphore.Release();
             _mutationGate.Release();
         }
+
+        await RefreshAfterMutationAsync().ConfigureAwait(true);
     }
 
     [RelayCommand]
@@ -782,3 +790,7 @@ public sealed partial class MainViewModel : ObservableObject
 }
 
 public sealed record FilterOption(string Label, ClipFilter Value);
+
+public sealed record SourceOption(string Id, string Label);
+
+public sealed record CollectionOption(string? Id, string Label, int ItemCount);

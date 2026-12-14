@@ -36,6 +36,32 @@ public sealed class SelectionProbe
 
     private static readonly SemaphoreSlim ClipboardFallbackGate = new(1, 1);
     private readonly InputSimulator _input = new();
+    private readonly Func<IntPtr, CancellationToken, Task<SelectionProbeResult>> _readUia;
+    private readonly Func<IntPtr, CancellationToken, Task<SelectionProbeResult>> _readClipboard;
+    private readonly Func<IntPtr> _foreground;
+
+    public SelectionProbe()
+    {
+        _readUia = TryUiaAsync;
+        _readClipboard = TryClipboardAsync;
+        _foreground = NativeMethods.GetForegroundWindow;
+    }
+
+    internal SelectionProbe(
+        Func<IntPtr, CancellationToken, Task<SelectionProbeResult>> readUia,
+        Func<IntPtr, CancellationToken, Task<SelectionProbeResult>> readClipboard,
+        Func<IntPtr> foreground)
+    {
+        _readUia = readUia;
+        _readClipboard = readClipboard;
+        _foreground = foreground;
+    }
+
+    internal Task<SelectionProbeResult> TryGetAutomaticSelectionAsync(
+        IntPtr foregroundWindow, CancellationToken cancellationToken)
+        // No correlation is available between an injected Ctrl+C and a target process's
+        // independent copy. Automatic gestures must not sample or restore that clipboard.
+        => TryGetSelectionAsync(foregroundWindow, allowClipboardFallback: false, cancellationToken);
 
     /// <summary>
     /// Reads the selection of <paramref name="foregroundWindow"/>. <paramref name="allowClipboardFallback"/>
@@ -46,13 +72,25 @@ public sealed class SelectionProbe
         bool allowClipboardFallback,
         CancellationToken cancellationToken = default)
     {
-        var fromUia = await TryUiaAsync(foregroundWindow, cancellationToken).ConfigureAwait(false);
-        if (fromUia.HasText || !allowClipboardFallback)
+        if (cancellationToken.IsCancellationRequested) return SelectionProbeResult.None;
+        var fromUia = await _readUia(foregroundWindow, cancellationToken).ConfigureAwait(false);
+        if (cancellationToken.IsCancellationRequested) return SelectionProbeResult.None;
+        if (fromUia.HasText)
+        {
+            // The UIA read happens on a worker while focus can move: only accept the selection if
+            // the requesting window still owns the foreground. Otherwise the bar would be offered
+            // for a window the user already left (F-048).
+            return _foreground() == foregroundWindow
+                ? fromUia
+                : SelectionProbeResult.None;
+        }
+
+        if (!allowClipboardFallback)
         {
             return fromUia;
         }
 
-        return await TryClipboardAsync(foregroundWindow, cancellationToken).ConfigureAwait(false);
+        return await _readClipboard(foregroundWindow, cancellationToken).ConfigureAwait(false);
     }
 
     private static Task<SelectionProbeResult> TryUiaAsync(
@@ -167,11 +205,17 @@ public sealed class SelectionProbe
         }
 
         var completion = new TaskCompletionSource<SelectionProbeResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // The worker thread does not observe the caller's token by itself; a linked deadline makes
+        // sure a timed-out or superseded probe stops before (or right after) its Ctrl+C instead of
+        // sending keys long after the gesture ended (F-047).
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(ClipboardTimeout + TimeSpan.FromMilliseconds(150));
+        var workerToken = deadline.Token;
         var thread = new Thread(() =>
         {
             try
             {
-                completion.TrySetResult(CopyAndRead(foregroundWindow));
+                completion.TrySetResult(CopyAndRead(foregroundWindow, workerToken));
             }
             catch (Exception)
             {
@@ -209,12 +253,17 @@ public sealed class SelectionProbe
         }
     }
 
-    private SelectionProbeResult CopyAndRead(IntPtr foregroundWindow)
+    private SelectionProbeResult CopyAndRead(IntPtr foregroundWindow, CancellationToken cancellationToken)
     {
         IDataObject? backup = null;
         var sequenceBeforeSnapshot = NativeMethods.GetClipboardSequenceNumber();
         try
         {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return SelectionProbeResult.None;
+            }
+
             backup = Clipboard.GetDataObject();
         }
         catch (Exception)
@@ -231,6 +280,12 @@ public sealed class SelectionProbe
             return SelectionProbeResult.None;
         }
 
+        if (cancellationToken.IsCancellationRequested)
+        {
+            // Superseded before the copy: the clipboard was never touched.
+            return SelectionProbeResult.None;
+        }
+
         uint? probeSequence = null;
         try
         {
@@ -239,6 +294,11 @@ public sealed class SelectionProbe
             var watch = Stopwatch.StartNew();
             while (watch.Elapsed < ClipboardTimeout)
             {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+
                 Thread.Sleep(40);
                 var sequence = NativeMethods.GetClipboardSequenceNumber();
                 if (!SelectionClipboardPolicy.HasChanged(sequenceBeforeCopy, sequence))
@@ -291,25 +351,63 @@ public sealed class SelectionProbe
         }
         finally
         {
-            if (probeSequence is { } sequence
-                && SelectionClipboardPolicy.MayRestore(sequence, NativeMethods.GetClipboardSequenceNumber()))
+            RestoreAfterAbortedProbe(foregroundWindow, sequenceBeforeCopy, probeSequence, backup, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// Best-effort restore after the wait ended without a validated result: when our Ctrl+C landed
+    /// but the aborted wait never claimed its generation, watch briefly for the write to settle,
+    /// then put the user's original data back only if no one else has written since. A busy
+    /// clipboard must never break the gesture (F-047).
+    /// </summary>
+    private void RestoreAfterAbortedProbe(
+        IntPtr foregroundWindow,
+        uint sequenceBeforeCopy,
+        uint? probeSequence,
+        IDataObject? backup,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var generation = probeSequence;
+            if (generation is null
+                && SelectionClipboardPolicy.HasChanged(sequenceBeforeCopy, NativeMethods.GetClipboardSequenceNumber()))
             {
-                try
+                var watch = Stopwatch.StartNew();
+                while (watch.Elapsed < TimeSpan.FromMilliseconds(200)
+                       && !cancellationToken.IsCancellationRequested)
                 {
-                    if (backup is null)
+                    Thread.Sleep(25);
+                    var owner = NativeMethods.GetClipboardOwner();
+                    NativeMethods.GetWindowThreadProcessId(owner, out var ownerProcessId);
+                    NativeMethods.GetWindowThreadProcessId(foregroundWindow, out var targetProcessId);
+                    if (ownerProcessId != 0 && ownerProcessId == targetProcessId)
                     {
-                        Clipboard.Clear();
+                        generation = NativeMethods.GetClipboardSequenceNumber();
+                        break;
                     }
-                    else
-                    {
-                        Clipboard.SetDataObject(backup, copy: true);
-                    }
-                }
-                catch (Exception)
-                {
-                    // Restoring is best effort: a locked clipboard must not break the gesture.
                 }
             }
+
+            if (generation is not { } sequence
+                || !SelectionClipboardPolicy.MayRestore(sequence, NativeMethods.GetClipboardSequenceNumber()))
+            {
+                return;
+            }
+
+            if (backup is null)
+            {
+                Clipboard.Clear();
+            }
+            else
+            {
+                Clipboard.SetDataObject(backup, copy: true);
+            }
+        }
+        catch (Exception)
+        {
+            // Restoring is best effort: a locked clipboard must not break the gesture.
         }
     }
 }

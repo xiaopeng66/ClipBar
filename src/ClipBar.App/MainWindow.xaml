@@ -3,9 +3,12 @@
                  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                  xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
                  xmlns:services="clr-namespace:ClipBar.App.Services"
+                 xmlns:controls="clr-namespace:ClipBar.App.Controls"
                  xmlns:platform="clr-namespace:ClipBar.App.Platform"
+                 xmlns:loc="clr-namespace:ClipBar.App.Localization"
                  xmlns:core="clr-namespace:ClipBar.Core.Models;assembly=ClipBar.Core"
                  Title="ClipBar"
+                 AutomationProperties.Name="ClipBar"
                  Width="420"
                  Height="620"
                  MinWidth="360"
@@ -17,88 +20,84 @@
                  Topmost="True"
                  Background="Transparent"
                  AllowsTransparency="False"
-                 FontFamily="Segoe UI Variable Text, Segoe UI"
-                 FontSize="13"
+                 FontFamily="{x:Static services:AppTypography.UiFontFamily}"
+                 FontSize="{x:Static services:AppTypography.BodySize}"
+                 FontWeight="{x:Static services:AppTypography.NormalWeight}"
                  TextOptions.TextFormattingMode="Ideal"
                  TextOptions.TextRenderingMode="ClearType"
                  UseLayoutRounding="True"
                  SnapsToDevicePixels="True"
                  Activated="Window_Activated"
                  services:ThemeService.DeclaredBackdrop="Acrylic"
+                 services:ItemActionDisclosure.IsEnabled="True"
+                 services:HistoryHoverPreview.IsEnabled="True"
                  Deactivated="Window_Deactivated"
                  PreviewKeyDown="Window_PreviewKeyDown">
 
     <Window.Resources>
-        <!-- The stock ListBox template floats its scrollbar over the item area: the thumb
-             drew on top of the card's right edge, and because the cards ran to the list's
-             right edge while being inset on the left, the left margin looked wider than the
-             right one. This list is templated instead: the scrollbar occupies its own gutter
-             on the right, outside the card column, and the cards are inset by the same 12 DIP
-             on both sides. -->
-        <Style x:Key="GutterScrollBar" TargetType="ScrollBar">
-            <!-- Width alone is not enough: the themed ScrollBar carries a MinWidth that wins
-                 over the setter, which left the thumb 14 DIP wide and overlapping the card.
-                 The bar gets the full 12 DIP gutter as its hit area (comfortable to drag),
-                 while the thumb itself is drawn 6 DIP wide and centred inside it, so the
-                 visible indicator stays slim and clear of the cards. -->
-            <Setter Property="Width" Value="12" />
-            <Setter Property="MinWidth" Value="12" />
-            <Setter Property="MaxWidth" Value="12" />
-            <Setter Property="Background" Value="Transparent" />
-            <Setter Property="Template">
+        <Style TargetType="ui:Button" BasedOn="{StaticResource AppActionButton}" />
+        <Style x:Key="TypeFilterButton" TargetType="ui:Button" BasedOn="{StaticResource AppActionButton}">
+            <Setter Property="Height" Value="28" />
+            <Setter Property="Padding" Value="12,0" />
+            <Setter Property="Margin" Value="0,0,6,0" />
+            <!-- Keep a single content tree when selection moves. The mark occupies
+                 the lower inset, leaving the label and neighbouring targets in place. -->
+            <Setter Property="ContentTemplate">
                 <Setter.Value>
-                    <ControlTemplate TargetType="ScrollBar">
-                        <Grid Background="Transparent">
-                            <Track x:Name="PART_Track" IsDirectionReversed="True">
-                                <Track.Thumb>
-                                    <Thumb>
-                                        <Thumb.Template>
-                                            <ControlTemplate TargetType="Thumb">
-                                                <!-- Transparent root so the whole 12 DIP bar is
-                                                     draggable; the visible pill is only 6 DIP. -->
-                                                <Grid Background="Transparent">
-                                                    <Border x:Name="ThumbBody"
-                                                            Margin="3,0"
-                                                            CornerRadius="3"
-                                                            Background="{DynamicResource TextFillColorSecondaryBrush}"
-                                                            Opacity="0.45" />
-                                                </Grid>
-                                                <ControlTemplate.Triggers>
-                                                    <Trigger Property="IsMouseOver" Value="True">
-                                                        <Setter TargetName="ThumbBody"
-                                                                Property="Opacity" Value="0.75" />
-                                                    </Trigger>
-                                                </ControlTemplate.Triggers>
-                                            </ControlTemplate>
-                                        </Thumb.Template>
-                                    </Thumb>
-                                </Track.Thumb>
-                                <Track.IncreaseRepeatButton>
-                                    <RepeatButton Command="ScrollBar.PageDownCommand"
-                                                  Opacity="0" Focusable="False" IsTabStop="False" />
-                                </Track.IncreaseRepeatButton>
-                                <Track.DecreaseRepeatButton>
-                                    <RepeatButton Command="ScrollBar.PageUpCommand"
-                                                  Opacity="0" Focusable="False" IsTabStop="False" />
-                                </Track.DecreaseRepeatButton>
-                            </Track>
+                    <DataTemplate>
+                        <Grid>
+                            <TextBlock Text="{Binding}" VerticalAlignment="Center" />
+                            <Border x:Name="SelectionMark" Width="14" Height="2" CornerRadius="1"
+                                    VerticalAlignment="Bottom" Margin="0,0,0,-3" IsHitTestVisible="False"
+                                    Background="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ui:Button}}"
+                                    Visibility="Hidden" />
                         </Grid>
-                    </ControlTemplate>
+                        <DataTemplate.Triggers>
+                            <DataTrigger Binding="{Binding Appearance, RelativeSource={RelativeSource AncestorType=ui:Button}}"
+                                         Value="Primary">
+                                <Setter TargetName="SelectionMark" Property="Visibility" Value="Visible" />
+                            </DataTrigger>
+                        </DataTemplate.Triggers>
+                    </DataTemplate>
                 </Setter.Value>
             </Setter>
+            <Style.Triggers>
+                <Trigger Property="Appearance" Value="Primary">
+                    <Setter Property="AutomationProperties.ItemStatus" Value="{loc:Text Key=History.Filter.Selected}" />
+                </Trigger>
+            </Style.Triggers>
         </Style>
+
+        <Style x:Key="MainPanelFrameStyle" TargetType="Border" BasedOn="{StaticResource AppWindowFrame}">
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding KeepPanelFrameActive, RelativeSource={RelativeSource AncestorType=Window}}"
+                             Value="True">
+                    <Setter Property="BorderBrush" Value="{DynamicResource HistorySelectedBorderBrush}" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- The scrollbar has a reserved column, not an overlay. Its 12 DIP gutter is also
+             the card's right outer inset, so the card edges stay equally far from the panel. -->
+        <Style x:Key="GutterScrollBar" TargetType="ScrollBar" BasedOn="{StaticResource AppScrollBar}" />
 
         <Style x:Key="HistoryScrollViewer" TargetType="ScrollViewer">
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ScrollViewer">
                         <Grid Background="{TemplateBinding Background}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="12" />
+                            </Grid.ColumnDefinitions>
                             <ScrollContentPresenter x:Name="PART_ScrollContentPresenter"
+                                                    Grid.Column="0" ClipToBounds="True"
                                                     Margin="{TemplateBinding Padding}"
                                                     CanContentScroll="{TemplateBinding CanContentScroll}"
                                                     Content="{TemplateBinding Content}"
                                                     ContentTemplate="{TemplateBinding ContentTemplate}" />
                             <ScrollBar x:Name="PART_VerticalScrollBar"
+                                       Grid.Column="1"
                                        Style="{StaticResource GutterScrollBar}"
                                        Orientation="Vertical"
                                        HorizontalAlignment="Right"
@@ -128,7 +127,7 @@
             <Setter Property="ItemsPanel">
                 <Setter.Value>
                     <ItemsPanelTemplate>
-                        <VirtualizingStackPanel />
+                        <controls:HistoryViewportPanel />
                     </ItemsPanelTemplate>
                 </Setter.Value>
             </Setter>
@@ -149,12 +148,6 @@
                                 <ItemsPresenter />
                             </ScrollViewer>
                         </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
-                                <Setter TargetName="ListBorder" Property="BorderBrush"
-                                        Value="{DynamicResource HistoryFocusBrush}" />
-                            </Trigger>
-                        </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
@@ -180,6 +173,37 @@
             </Setter>
         </Style>
 
+        <!-- Flattened semantic headers use the original caption geometry. They are
+             physical cells only, never selectable history rows or action containers. -->
+        <DataTemplate x:Key="HistoryHeaderTemplate">
+            <TextBlock Text="{Binding Name}"
+                       Margin="20,10,0,3"
+                       FontSize="{x:Static services:AppTypography.SecondarySize}"
+                       FontWeight="{x:Static services:AppTypography.SemiBoldWeight}"
+                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+        </DataTemplate>
+        <Style x:Key="FlatHistoryHeaderStyle" TargetType="ListBoxItem">
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Margin" Value="0" />
+            <Setter Property="MinHeight" Value="13" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="IsTabStop" Value="False" />
+            <Setter Property="Cursor" Value="Arrow" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="AutomationProperties.Name" Value="{Binding Name}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListBoxItem">
+                        <ContentPresenter Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}" />
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <Style x:Key="ClipItemContainerStyle" TargetType="ListBoxItem">
             <EventSetter Event="MouseEnter" Handler="HistoryItem_MouseEnter" />
             <EventSetter Event="MouseLeave" Handler="HistoryItem_MouseLeave" />
@@ -193,16 +217,15 @@
             <!-- F-12: without a name the UIA tree reported every history row as the view-model
                  type name, so screen readers could not tell rows apart. The visible title text
                  is the semantic the row carries. -->
-            <Setter Property="AutomationProperties.Name" Value="{Binding Title}" />
+            <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName}" />
+            <Setter Property="AutomationProperties.HelpText" Value="{Binding TruncationDescription}" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ListBoxItem">
                         <Grid>
-                            <!-- 12 DIP on both sides: the scrollbar is an overlay in the far
-                                 right gutter, so the card edge can sit the same distance from
-                                 the panel edge as it does on the left. -->
+                            <!-- The reserved scrollbar column supplies the right 12 DIP inset. -->
                             <Border x:Name="Card"
-                                    Margin="12,3"
+                                    Margin="12,3,0,3"
                                     Padding="8"
                                     CornerRadius="10"
                                     BorderThickness="1"
@@ -223,6 +246,12 @@
                                         Value="{DynamicResource HistoryHoverBrush}" />
                             </DataTrigger>
                             <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="Card" Property="Background"
+                                        Value="{DynamicResource HistorySelectedBrush}" />
+                                <Setter TargetName="Card" Property="BorderBrush"
+                                        Value="{DynamicResource HistorySelectedBorderBrush}" />
+                            </Trigger>
+                            <Trigger Property="services:PointerSelectionVisual.IsPressed" Value="True">
                                 <Setter TargetName="Card" Property="Background"
                                         Value="{DynamicResource HistorySelectedBrush}" />
                                 <Setter TargetName="Card" Property="BorderBrush"
@@ -272,13 +301,28 @@
             <Setter Property="Padding" Value="0" />
             <Setter Property="Background" Value="Transparent" />
             <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
             <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="FocusVisualStyle" Value="{DynamicResource AppKeyboardFocus}" />
+            <Setter Property="Template" Value="{DynamicResource AppIconButtonTemplate}" />
+        </Style>
+
+        <Style x:Key="PanelPinButton" TargetType="ToggleButton">
+            <Setter Property="Width" Value="30" />
+            <Setter Property="Height" Value="30" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderBrush" Value="Transparent" />
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="FocusVisualStyle" Value="{DynamicResource AppKeyboardFocus}" />
             <Setter Property="Template">
                 <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="Bg" CornerRadius="6" Background="Transparent">
-                            <ContentPresenter HorizontalAlignment="Center"
-                                              VerticalAlignment="Center" />
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="Bg" CornerRadius="6" BorderThickness="1"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                Background="{TemplateBinding Background}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
@@ -289,10 +333,27 @@
                                 <Setter TargetName="Bg" Property="Background"
                                         Value="{DynamicResource SubtleFillColorTertiaryBrush}" />
                             </Trigger>
-                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                            <Trigger Property="IsChecked" Value="True">
                                 <Setter TargetName="Bg" Property="Background"
-                                        Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+                                        Value="{DynamicResource PanelPinCheckedBackgroundBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource PanelPinCheckedForegroundBrush}" />
                             </Trigger>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="IsChecked" Value="True" />
+                                    <Condition Property="IsMouseOver" Value="True" />
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="Bg" Property="Background"
+                                        Value="{DynamicResource PanelPinCheckedHoverBrush}" />
+                            </MultiTrigger>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="IsChecked" Value="True" />
+                                    <Condition Property="IsPressed" Value="True" />
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="Bg" Property="Background"
+                                        Value="{DynamicResource PanelPinCheckedPressedBrush}" />
+                            </MultiTrigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
@@ -310,9 +371,7 @@
                 Background="{DynamicResource AppSurfaceBrush}"
                 Opacity="{DynamicResource SurfaceLayerOpacity}" />
 
-        <Border CornerRadius="8"
-                BorderThickness="1"
-                BorderBrush="{DynamicResource SurfaceStrokeColorDefaultBrush}">
+        <Border x:Name="PanelFrame" Style="{StaticResource MainPanelFrameStyle}">
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="56" />
@@ -325,10 +384,11 @@
 
                 <!-- Header -->
                 <Grid Grid.Row="0"
-                      Margin="12,8,10,0">
+                      Margin="16,0,16,0">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
@@ -418,16 +478,6 @@
                                          Fill="{DynamicResource LogoBackgroundBrush}" />
                             </Grid>
                         </Viewbox>
-                        <StackPanel VerticalAlignment="Center" Margin="7,0,0,0">
-                            <TextBlock Text="ClipBar"
-                                       FontSize="14"
-                                       FontWeight="SemiBold"
-                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
-                            <TextBlock Text="剪贴板历史"
-                                       Margin="0,1,0,0"
-                                       FontSize="10"
-                                       Foreground="{DynamicResource TextFillColorTertiaryBrush}" />
-                        </StackPanel>
                     </StackPanel>
 
                     <Border Grid.Column="1"
@@ -460,9 +510,10 @@
                                  placeholder on the text baseline. -->
                             <TextBox x:Name="SearchBox"
                                      Style="{StaticResource SearchTextBox}"
-                                     AutomationProperties.Name="搜索剪贴板"
+                                     AutomationProperties.Name="{loc:Text Key=Main.Search}"
                                      Margin="34,0,10,0"
-                                     FontSize="13"
+                                     FontSize="{x:Static services:AppTypography.BodySize}"
+                                     FontWeight="{x:Static services:AppTypography.NormalWeight}"
                                      VerticalContentAlignment="Center"
                                      Foreground="{DynamicResource TextFillColorPrimaryBrush}"
                                      CaretBrush="{DynamicResource TextFillColorPrimaryBrush}"
@@ -474,40 +525,50 @@
                                  string out of TextBox.Text until it is committed, so a binding to
                                  SearchText left the hint drawn underneath the composing glyphs. -->
                             <TextBlock x:Name="SearchPlaceholder"
-                                       Text="搜索剪贴板"
+                                       Text="{loc:Text Key=Main.Search}"
                                        Margin="34,0,0,0"
                                        VerticalAlignment="Center"
-                                       FontSize="13"
+                                       FontSize="{x:Static services:AppTypography.BodySize}"
+                                       FontWeight="{x:Static services:AppTypography.NormalWeight}"
                                        Foreground="{DynamicResource TextFillColorTertiaryBrush}"
                                        IsHitTestVisible="False" />
                         </Grid>
                     </Border>
 
-                    <Button Grid.Column="2"
-                            Style="{StaticResource IconButton}"
-                            Margin="6,0,0,0"
-                            Click="Settings_Click"
-                            ToolTip="设置" AutomationProperties.Name="设置">
-                        <ui:SymbolIcon Symbol="Settings24" FontSize="16"
-                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
-                    </Button>
+                    <ToggleButton x:Name="PanelPinToggle" Grid.Column="2"
+                                  Style="{StaticResource PanelPinButton}"
+                                  Margin="4,0,0,0"
+                                  Click="PanelPin_Click"
+                                  ToolTip="{loc:Text Key=Main.KeepOpen}"
+                                  AutomationProperties.Name="{loc:Text Key=Main.KeepOpen}">
+                        <ui:SymbolIcon Symbol="Pin24" FontSize="16"
+                                       Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}" />
+                    </ToggleButton>
 
                     <Button Grid.Column="3"
                             Style="{StaticResource IconButton}"
-                            Margin="2,0,0,0"
+                            Margin="4,0,0,0"
+                            Click="Settings_Click"
+                            ToolTip="{loc:Text Key=Common.Settings}" AutomationProperties.Name="{loc:Text Key=Common.Settings}">
+                        <ui:SymbolIcon Symbol="Settings24" FontSize="16"
+                                       Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                    </Button>
+
+                    <Button Grid.Column="4"
+                            Style="{StaticResource AppWindowCloseButton}"
+                            Margin="4,0,0,0"
                             Click="Close_Click"
-                            ToolTip="关闭" AutomationProperties.Name="关闭">
+                            ToolTip="{loc:Text Key=Common.Close}" AutomationProperties.Name="{loc:Text Key=Common.Close}">
                         <ui:SymbolIcon Symbol="Dismiss24" FontSize="16"
-                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                       Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
                     </Button>
                 </Grid>
 
-                <!-- Filters. Same horizontal inset as the header grid above (12 / 10), so the
-                     first filter's border lines up with the search box's left border.
+                <!-- Filters share the header's symmetric 16 DIP horizontal insets.
                      One single row of type chips: the source filter moved to the footer's right
                      corner, and the old wide dropdown used to wrap this row on narrow windows. -->
                 <ItemsControl Grid.Row="1"
-                              Margin="12,2,10,4"
+                              Margin="16,2,16,4"
                               VerticalAlignment="Center"
                               ItemsSource="{Binding Filters}">
                     <ItemsControl.ItemsPanel>
@@ -524,18 +585,11 @@
                     </ItemsControl.ItemContainerStyle>
                     <ItemsControl.ItemTemplate>
                         <DataTemplate>
-                            <!-- WPF-UI's own button template, the same one the settings window
-                                 uses: no hand-drawn stroke, so no theme-coloured edge can land on
-                                 the rounded corners. The active filter is Primary; the rest are
-                                 Subtle pills. -->
-                            <ui:Button Margin="0,0,6,0"
-                                       Height="28"
-                                       Padding="12,0"
-                                       CornerRadius="6"
-                                       FontSize="12"
+                            <ui:Button Style="{StaticResource TypeFilterButton}"
+                                       ClickMode="Press"
                                        Content="{Binding Label}"
                                        AutomationProperties.Name="{Binding Label}"
-                                       Command="{Binding DataContext.SelectFilterCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                       Command="{Binding DataContext.SelectFilterFromInputCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                        CommandParameter="{Binding}">
                                 <ui:Button.Appearance>
                                     <MultiBinding Converter="{StaticResource FilterAppearance}">
@@ -548,13 +602,20 @@
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>
 
-                <!-- History -->
+                <!-- Full logical history is retained by Display.FullRows/Groups. Items.Count
+                     on this host reports ONLY physical viewport slots, not history results. -->
                 <Grid Grid.Row="2">
-                    <ListBox x:Name="HistoryList"
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <controls:FlatHistoryListBox x:Name="HistoryList"
                              Margin="0,0,0,0"
                              Style="{StaticResource HistoryListStyle}"
-                             ItemsSource="{Binding ItemsView}"
-                             SelectedItem="{Binding SelectedItem, Mode=TwoWay}"
+                             LogicalItemsSource="{Binding ItemsView}"
+                             SelectedRow="{Binding SelectedItem, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                             HeaderTemplate="{StaticResource HistoryHeaderTemplate}"
+                             HeaderContainerStyle="{StaticResource FlatHistoryHeaderStyle}"
                              ItemContainerStyle="{StaticResource ClipItemContainerStyle}"
                              Background="Transparent"
                              BorderThickness="0"
@@ -562,39 +623,45 @@
                              VirtualizingPanel.IsVirtualizing="True"
                              VirtualizingPanel.VirtualizationMode="Recycling"
                              VirtualizingPanel.IsVirtualizingWhenGrouping="True"
+                             IsEnabled="{Binding CanInteractWithHistory}"
                              ContextMenuOpening="HistoryList_ContextMenuOpening"
-                             PreviewMouseRightButtonDown="HistoryList_PreviewMouseRightButtonDown"
-                             PreviewMouseLeftButtonUp="HistoryList_PreviewMouseLeftButtonUp">
-                        <ListBox.GroupStyle>
-                            <GroupStyle ContainerStyle="{StaticResource HistoryGroupStyle}">
-                                <GroupStyle.HeaderTemplate>
-                                    <DataTemplate>
-                                        <TextBlock Text="{Binding Name}"
-                                                   Margin="20,10,0,3"
-                                                   FontSize="12"
-                                                   FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
-                                    </DataTemplate>
-                                </GroupStyle.HeaderTemplate>
-                            </GroupStyle>
-                        </ListBox.GroupStyle>
-                        <ListBox.ItemTemplate>
+                             PreviewMouseRightButtonDown="HistoryList_PreviewMouseRightButtonDown">
+                        <controls:FlatHistoryListBox.ItemTemplate>
                             <DataTemplate>
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
 
-                                    <!-- Content column: the image preview (Large/Medium) or the
-                                         icon + text row (Small and non-image clips). Images size
-                                         against THIS column, so they can never run underneath the
-                                         action buttons. -->
-                                    <Grid x:Name="ContentColumn" Grid.Column="0">
-                                        <!-- The tooltip belongs to the image, not the whole row. -->
+                                    <!-- Text rows borrow the hidden action lane. Large/Medium
+                                         previews always keep one column, so disclosure cannot
+                                         change their available width or row height. -->
+                                    <Grid x:Name="ContentColumn" Grid.Column="0" Background="Transparent"
+                                          services:HistoryHoverPreview.Item="{Binding Model}">
+                                        <Grid.Style>
+                                            <Style TargetType="Grid">
+                                                <Setter Property="Grid.ColumnSpan" Value="1" />
+                                                <Style.Triggers>
+                                                    <MultiDataTrigger>
+                                                        <MultiDataTrigger.Conditions>
+                                                            <Condition Binding="{Binding ShowTextRow}" Value="True" />
+                                                            <Condition Binding="{Binding IsPointerOver}" Value="False" />
+                                                            <Condition Binding="{Binding Path=(services:ItemActionDisclosure.IsKeyboardDisclosureOpen), RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="False" />
+                                                        </MultiDataTrigger.Conditions>
+                                                        <Setter Property="Grid.ColumnSpan" Value="2" />
+                                                    </MultiDataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Grid.Style>
+                                        <!-- The shared stationary preview also covers text and file rows. -->
                                         <Grid MinHeight="30"
                                               Visibility="{Binding ShowPreview, Converter={StaticResource BoolToVisibility}}">
-                                            <Border
+                                            <controls:HistoryPreviewBorder x:Name="PreviewMeasureBorder"
                                                     HorizontalAlignment="Left"
                                                     Margin="0,2,0,4"
                                                     ClipToBounds="True"
@@ -603,41 +670,31 @@
                                                        Stretch="Uniform"
                                                        StretchDirection="DownOnly"
                                                        SizeChanged="Thumbnail_SizeChanged"
-                                                       ToolTipService.InitialShowDelay="350"
-                                                       ToolTipService.ShowDuration="30000"
                                                        RenderOptions.BitmapScalingMode="HighQuality">
-                                                    <Image.ToolTip>
-                                                        <ToolTip DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}"
-                                                                 Placement="Mouse" MaxWidth="300">
-                                                            <StackPanel>
-                                                                <TextBlock Text="{Binding Title}" FontSize="13"
-                                                                           Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
-                                                                <TextBlock Text="{Binding Subtitle}" Margin="0,3,0,0"
-                                                                           FontSize="11" TextWrapping="Wrap"
-                                                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
-                                                            </StackPanel>
-                                                        </ToolTip>
-                                                    </Image.ToolTip>
                                                     <Image.Width>
                                                         <MultiBinding Converter="{StaticResource ThumbnailSize}" ConverterParameter="Width">
                                                             <Binding Path="Thumbnail" />
                                                             <Binding Path="DpiScale" RelativeSource="{RelativeSource AncestorType=Window}" />
-                                                            <Binding Path="ActualWidth" ElementName="ContentColumn" />
+                                                            <Binding Path="ContentMeasureWidth" ElementName="PreviewMeasureBorder" />
                                                             <Binding Path="ActualHeight" RelativeSource="{RelativeSource AncestorType=ListBox}" />
                                                             <Binding Path="ImagePreviewMode" RelativeSource="{RelativeSource AncestorType=Window}" />
+                                                            <Binding Path="PendingThumbnailPixelWidth" />
+                                                            <Binding Path="PendingThumbnailPixelHeight" />
                                                         </MultiBinding>
                                                     </Image.Width>
                                                     <Image.Height>
                                                         <MultiBinding Converter="{StaticResource ThumbnailSize}" ConverterParameter="Height">
                                                             <Binding Path="Thumbnail" />
                                                             <Binding Path="DpiScale" RelativeSource="{RelativeSource AncestorType=Window}" />
-                                                            <Binding Path="ActualWidth" ElementName="ContentColumn" />
+                                                            <Binding Path="ContentMeasureWidth" ElementName="PreviewMeasureBorder" />
                                                             <Binding Path="ActualHeight" RelativeSource="{RelativeSource AncestorType=ListBox}" />
                                                             <Binding Path="ImagePreviewMode" RelativeSource="{RelativeSource AncestorType=Window}" />
+                                                            <Binding Path="PendingThumbnailPixelWidth" />
+                                                            <Binding Path="PendingThumbnailPixelHeight" />
                                                         </MultiBinding>
                                                     </Image.Height>
                                                 </Image>
-                                            </Border>
+                                            </controls:HistoryPreviewBorder>
                                         </Grid>
 
                                         <!-- Small (and every non-image clip): icon slot on the left. -->
@@ -653,37 +710,23 @@
                                                     VerticalAlignment="Center"
                                                     ClipToBounds="True">
                                                 <Border.Style>
-                                                    <Style TargetType="Border">
-                                                        <Setter Property="Background" Value="{DynamicResource TextBadgeBrush}" />
+                                                    <Style TargetType="Border" BasedOn="{StaticResource HistoryTypeBadge}">
                                                         <Style.Triggers>
-                                                            <DataTrigger Binding="{Binding Kind}" Value="{x:Static core:ClipKind.Image}">
-                                                                <Setter Property="Background" Value="{DynamicResource ImageBadgeBrush}" />
-                                                            </DataTrigger>
-                                                            <DataTrigger Binding="{Binding Kind}" Value="{x:Static core:ClipKind.Files}">
-                                                                <Setter Property="Background" Value="{DynamicResource FileBadgeBrush}" />
+                                                            <DataTrigger Binding="{Binding ShowIconSymbol}" Value="False">
+                                                                <Setter Property="BorderThickness" Value="0" />
                                                             </DataTrigger>
                                                         </Style.Triggers>
                                                     </Style>
                                                 </Border.Style>
                                                 <Grid>
-                                                    <ui:SymbolIcon Symbol="{Binding IconSymbol}"
+                                                    <ui:SymbolIcon Style="{StaticResource HistoryTypeGlyph}"
                                                                    FontSize="18"
-                                                                   Foreground="{DynamicResource TextFillColorPrimaryBrush}"
                                                                    HorizontalAlignment="Center"
                                                                    VerticalAlignment="Center"
-                                                                   Visibility="{Binding ShowIconSymbol, Converter={StaticResource BoolToVisibility}}" />
-                                                    <Border Width="40" Height="40" CornerRadius="8"
-                                                            RenderOptions.BitmapScalingMode="HighQuality"
-                                                            Visibility="{Binding ShowIconImage, Converter={StaticResource BoolToVisibility}}">
-                                                        <Border.Background>
-                                                            <!-- Top-left aligned: a centered UniformToFill crop
-                                                                 of a screenshot showed the uninformative middle. -->
-                                                            <ImageBrush ImageSource="{Binding Thumbnail}"
-                                                                        Stretch="UniformToFill"
-                                                                        AlignmentX="Left"
-                                                                        AlignmentY="Top" />
-                                                        </Border.Background>
-                                                    </Border>
+                                                                   Visibility="{Binding ShowIconSymbol, Converter={StaticResource BoolToVisibility}}">
+                                                    </ui:SymbolIcon>
+                                                    <controls:MainThumbnailImage Source="{Binding Thumbnail}"
+                                                        Visibility="{Binding ShowIconImage, Converter={StaticResource BoolToVisibility}}" />
                                                 </Grid>
                                             </Border>
 
@@ -692,16 +735,30 @@
                                                      from the panel's search box. -->
                                                 <TextBlock services:TextHighlighter.Source="{Binding Title}"
                                                            services:TextHighlighter.Term="{Binding DataContext.SearchText, RelativeSource={RelativeSource AncestorType=Window}}"
-                                                           FontSize="13"
+                                                           FontSize="{x:Static services:AppTypography.BodySize}"
+                                                           FontWeight="{x:Static services:AppTypography.NormalWeight}"
                                                            Foreground="{DynamicResource TextFillColorPrimaryBrush}"
                                                            TextTrimming="CharacterEllipsis"
                                                            TextWrapping="NoWrap" />
-                                                <TextBlock Text="{Binding Subtitle}"
-                                                           Margin="0,2,0,0"
-                                                           FontSize="11"
-                                                           Foreground="{DynamicResource TextFillColorTertiaryBrush}"
-                                                           TextTrimming="CharacterEllipsis"
-                                                           TextWrapping="NoWrap" />
+                                                <Grid Margin="0,2,0,0">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <controls:HistorySubtitleHost>
+                                                        <TextBlock Text="{Binding Subtitle}"
+                                                                   FontSize="{x:Static services:AppTypography.MetadataSize}"
+                                                                   FontWeight="{x:Static services:AppTypography.NormalWeight}"
+                                                                   Foreground="{DynamicResource TextFillColorTertiaryBrush}"
+                                                                   TextTrimming="CharacterEllipsis"
+                                                                   TextWrapping="NoWrap" />
+                                                    </controls:HistorySubtitleHost>
+                                                    <Border x:Name="TruncationBadge"
+                                                            Grid.Column="1"
+                                                            Style="{StaticResource TruncationBadge}">
+                                                        <TextBlock Text="{loc:Text Key=Common.Truncated}" VerticalAlignment="Center" />
+                                                    </Border>
+                                                </Grid>
                                             </StackPanel>
                                         </Grid>
                                     </Grid>
@@ -712,7 +769,24 @@
                                                 Orientation="Horizontal"
                                                 VerticalAlignment="Center">
                                         <Button Style="{StaticResource ItemActionButton}"
-                                                ToolTip="固定" AutomationProperties.Name="固定"
+                                                ToolTip="{Binding CollectionTooltip}"
+                                                AutomationProperties.Name="{Binding CollectionTooltip}"
+                                                Click="CollectionItem_Click">
+                                            <ui:SymbolIcon Symbol="Star24" FontSize="14">
+                                                <ui:SymbolIcon.Style>
+                                                    <Style TargetType="ui:SymbolIcon">
+                                                        <Setter Property="Foreground" Value="{DynamicResource TextFillColorTertiaryBrush}" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsFavorite}" Value="True">
+                                                                <Setter Property="Foreground" Value="{DynamicResource BrandStrongBrush}" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </ui:SymbolIcon.Style>
+                                            </ui:SymbolIcon>
+                                        </Button>
+                                        <Button Style="{StaticResource ItemActionButton}"
+                                                ToolTip="{Binding PinActionText}" AutomationProperties.Name="{Binding PinActionText}"
                                                 Command="{Binding DataContext.TogglePinCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                 CommandParameter="{Binding}">
                                             <ui:SymbolIcon Symbol="Pin24" FontSize="14">
@@ -729,7 +803,7 @@
                                             </ui:SymbolIcon>
                                         </Button>
                                         <Button Style="{StaticResource ItemActionButton}"
-                                                ToolTip="删除" AutomationProperties.Name="删除"
+                                                ToolTip="{loc:Text Key=Common.Delete}" AutomationProperties.Name="{loc:Text Key=Common.Delete}"
                                                 Command="{Binding DataContext.DeleteCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                 CommandParameter="{Binding}">
                                             <ui:SymbolIcon Symbol="Delete24"
@@ -737,33 +811,85 @@
                                                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                                         </Button>
                                     </StackPanel>
+                                    <TextBlock Grid.Row="1" Grid.ColumnSpan="2"
+                                               Text="{Binding CollectionBadge}"
+                                               ToolTip="{Binding CollectionTooltip}"
+                                               Margin="2,4,0,0"
+                                               FontSize="{x:Static services:AppTypography.MetadataSize}"
+                                               FontWeight="{x:Static services:AppTypography.NormalWeight}"
+                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                               TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+                                               Focusable="False" IsHitTestVisible="False"
+                                               Visibility="{Binding IsFavorite, Converter={StaticResource BoolToVisibility}}" />
                                 </Grid>
                             </DataTemplate>
-                        </ListBox.ItemTemplate>
-                    </ListBox>
+                        </controls:FlatHistoryListBox.ItemTemplate>
+                    </controls:FlatHistoryListBox>
 
-                    <StackPanel HorizontalAlignment="Center"
+                    <StackPanel x:Name="HistoryEmptyState"
+                                Margin="16,0"
                                 VerticalAlignment="Center"
                                 IsHitTestVisible="False"
-                                Visibility="{Binding IsEmpty, Converter={StaticResource BoolToVisibility}}">
+                                Visibility="{Binding IsHistoryEmptyStateVisible, Converter={StaticResource BoolToVisibility}}">
                         <ui:SymbolIcon Symbol="Clipboard24"
+                                       HorizontalAlignment="Center"
                                        FontSize="38"
                                        Foreground="{DynamicResource BrandBrush}" />
-                        <TextBlock Text="复制的内容会出现在这里"
+                        <TextBlock x:Name="HistoryEmptyMessage" Text="{Binding HistoryEmptyText}"
                                    Margin="0,10,0,0"
-                                   HorizontalAlignment="Center"
+                                   TextAlignment="Center" TextWrapping="Wrap"
+                                   FontSize="{x:Static services:AppTypography.SecondarySize}"
+                                   FontWeight="{x:Static services:AppTypography.NormalWeight}"
                                    Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
-                        <TextBlock Text="{Binding HotkeyText, StringFormat=按 {0} 打开}"
+                        <TextBlock Text="{Binding HotkeyText, StringFormat={loc:Text Key=Main.OpenHint}}"
+                                   Visibility="{Binding ShowHistoryEmptyHints, Converter={StaticResource BoolToVisibility}}"
                                    Margin="0,4,0,0"
                                    HorizontalAlignment="Center"
-                                   FontSize="11"
+                                   FontSize="{x:Static services:AppTypography.MetadataSize}"
+                                   FontWeight="{x:Static services:AppTypography.NormalWeight}"
                                    Foreground="{DynamicResource TextFillColorTertiaryBrush}" />
-                        <TextBlock Text="右键条目可查看更多操作"
+                        <TextBlock Text="{loc:Text Key=Main.MoreActions}"
+                                   Visibility="{Binding ShowHistoryEmptyHints, Converter={StaticResource BoolToVisibility}}"
                                    Margin="0,4,0,0"
                                    HorizontalAlignment="Center"
-                                   FontSize="11"
+                                   FontSize="{x:Static services:AppTypography.MetadataSize}"
+                                   FontWeight="{x:Static services:AppTypography.NormalWeight}"
                                    Foreground="{DynamicResource TextFillColorTertiaryBrush}" />
                     </StackPanel>
+
+                    <UniformGrid Grid.Row="1"
+                                 Columns="4"
+                                 Margin="12,2,12,4"
+                                 Visibility="{Binding HasHistoryPages, Converter={StaticResource BoolToVisibility}}">
+                        <ui:Button x:Name="FirstHistoryPageButton" HorizontalAlignment="Stretch"
+                                   Appearance="Secondary" Padding="4,4" MinWidth="0" Margin="0,0,4,0"
+                                   ToolTip="{loc:Text Key=History.FirstPage}"
+                                   AutomationProperties.Name="{loc:Text Key=History.FirstPage}"
+                                   Command="{Binding ShowFirstHistoryPageCommand}">
+                            <TextBlock Text="{loc:Text Key=History.FirstPage}" TextTrimming="CharacterEllipsis" />
+                        </ui:Button>
+                        <ui:Button x:Name="PreviousHistoryPageButton" HorizontalAlignment="Stretch"
+                                   Appearance="Secondary" Padding="4,4" MinWidth="0" Margin="0,0,4,0"
+                                   ToolTip="{loc:Text Key=History.PreviousPage}"
+                                   AutomationProperties.Name="{loc:Text Key=History.PreviousPage}"
+                                   Command="{Binding ShowNewerHistoryPageCommand}">
+                            <TextBlock Text="{loc:Text Key=History.PreviousPage}" TextTrimming="CharacterEllipsis" />
+                        </ui:Button>
+                        <ui:Button x:Name="NextHistoryPageButton" HorizontalAlignment="Stretch"
+                                   Appearance="Secondary" Padding="4,4" MinWidth="0" Margin="0,0,4,0"
+                                   ToolTip="{loc:Text Key=History.NextPage}"
+                                   AutomationProperties.Name="{loc:Text Key=History.NextPage}"
+                                   Command="{Binding ShowOlderHistoryPageCommand}">
+                            <TextBlock Text="{loc:Text Key=History.NextPage}" TextTrimming="CharacterEllipsis" />
+                        </ui:Button>
+                        <ui:Button x:Name="LastHistoryPageButton" HorizontalAlignment="Stretch"
+                                   Appearance="Secondary" Padding="4,4" MinWidth="0"
+                                   ToolTip="{loc:Text Key=History.LastPage}"
+                                   AutomationProperties.Name="{loc:Text Key=History.LastPage}"
+                                   Command="{Binding ShowLastHistoryPageCommand}">
+                            <TextBlock Text="{loc:Text Key=History.LastPage}" TextTrimming="CharacterEllipsis" />
+                        </ui:Button>
+                    </UniformGrid>
                 </Grid>
 
                 <!-- Footer. Per-clip actions live in the right-click menu; a bottom strip competes
@@ -772,7 +898,7 @@
                      deactivates the panel the way the old separate toast window did. -->
                 <Border
                         Grid.Row="3"
-                        Margin="12,4,10,8"
+                        Margin="12,4,12,8"
                         Padding="12,8"
                         CornerRadius="8"
                         Background="{DynamicResource SystemFillColorCautionBackgroundBrush}"
@@ -793,23 +919,23 @@
                         <TextBlock Grid.Column="1"
                                    Text="{Binding UndoMessage}"
                                    VerticalAlignment="Center"
-                                   FontSize="13"
-                                   FontWeight="SemiBold"
+                                   FontSize="{x:Static services:AppTypography.BodySize}"
+                                   FontWeight="{x:Static services:AppTypography.SemiBoldWeight}"
                                    Foreground="{DynamicResource TextFillColorPrimaryBrush}"
                                    TextTrimming="CharacterEllipsis"
                                    TextWrapping="NoWrap" />
                         <ui:Button Grid.Column="2"
-                                   Content="撤销"
+                                   Content="{loc:Text Key=Main.Undo}"
                                    Appearance="Primary"
                                    MinWidth="80"
                                    Height="30"
                                    Margin="10,0,0,0"
                                    Command="{Binding UndoDeleteCommand}"
-                                   AutomationProperties.Name="撤销删除" />
+                                   AutomationProperties.Name="{loc:Text Key=Main.UndoDelete}" />
                     </Grid>
                 </Border>
 
-                <Grid Grid.Row="4" Margin="12,0,10,0">
+                <Grid Grid.Row="4" Margin="12,0,12,0">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
@@ -819,36 +945,62 @@
                     <!-- Secondary (not tertiary) so the count stays legible on the acrylic panel. -->
                     <TextBlock Text="{Binding CountText}"
                                VerticalAlignment="Center"
-                               FontSize="11"
+                               FontSize="{x:Static services:AppTypography.MetadataSize}"
+                               FontWeight="{x:Static services:AppTypography.NormalWeight}"
                                Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
 
-                    <TextBlock Grid.Column="1"
-                               Text="{Binding HotkeyText}"
+                    <TextBlock x:Name="PanelHotkeyText" Grid.Column="1"
+                               Text="{Binding HotkeyText}" ToolTip="{Binding HotkeyText}"
+                               TextTrimming="CharacterEllipsis"
                                HorizontalAlignment="Center"
                                VerticalAlignment="Center"
-                               FontSize="11"
+                               FontSize="{x:Static services:AppTypography.MetadataSize}"
+                               FontWeight="{x:Static services:AppTypography.NormalWeight}"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+
+                    <TextBlock x:Name="FilterTimingStatus" Grid.Column="1"
+                               Visibility="Collapsed"
+                               IsHitTestVisible="False"
+                               TextTrimming="CharacterEllipsis"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"
+                               FontSize="{x:Static services:AppTypography.MetadataSize}"
                                Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
 
                     <!-- Source filter moved here from the chip row: the footer's right corner is
                          the one place for a list-wide control, and 清空 lives in 设置/托盘 only.
                          Opens above the button (it sits at the panel's bottom edge). -->
-                    <Grid Grid.Column="2" VerticalAlignment="Center">
-                        <Button
-                                Style="{StaticResource IconButton}"
-                                Click="SourceFilter_Click"
-                                ToolTip="{Binding SelectedSource, StringFormat=来源：{0}}"
-                                AutomationProperties.Name="来源筛选">
-                            <ui:SymbolIcon Symbol="Filter24"
-                                           FontSize="16"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
-                        </Button>
-                        <!-- Accent dot while a non-default source is selected. -->
-                        <Border Width="6" Height="6" CornerRadius="3" Margin="0,2,1,0"
-                                HorizontalAlignment="Right" VerticalAlignment="Top"
-                                Background="{DynamicResource AccentFillColorDefaultBrush}"
-                                IsHitTestVisible="False"
-                                Visibility="{Binding IsSourceFiltered, Converter={StaticResource BoolToVisibility}}" />
-                    </Grid>
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Grid Margin="0,0,2,0">
+                            <Button x:Name="CollectionFilterButton"
+                                    Style="{StaticResource IconButton}"
+                                    Click="CollectionFilter_Click"
+                                    ToolTip="{Binding CollectionFilterTooltip}"
+                                    AutomationProperties.Name="{loc:Text Key=Main.CollectionFilter}">
+                                <ui:SymbolIcon Symbol="Star24" FontSize="16"
+                                               Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                            </Button>
+                            <Border Width="6" Height="6" CornerRadius="3" Margin="0,2,1,0"
+                                    HorizontalAlignment="Right" VerticalAlignment="Top"
+                                    Background="{DynamicResource AccentFillColorDefaultBrush}"
+                                    IsHitTestVisible="False"
+                                    Visibility="{Binding IsCollectionFiltered, Converter={StaticResource BoolToVisibility}}" />
+                        </Grid>
+                        <Grid>
+                            <Button Style="{StaticResource IconButton}"
+                                    Click="SourceFilter_Click"
+                                    ToolTip="{Binding SelectedSourceLabel, StringFormat={loc:Text Key=Main.SourceTooltip}}"
+                                    AutomationProperties.Name="{loc:Text Key=Main.SourceFilter}">
+                                <ui:SymbolIcon Symbol="Filter24" FontSize="16"
+                                               Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                            </Button>
+                            <Border Width="6" Height="6" CornerRadius="3" Margin="0,2,1,0"
+                                    HorizontalAlignment="Right" VerticalAlignment="Top"
+                                    Background="{DynamicResource AccentFillColorDefaultBrush}"
+                                    IsHitTestVisible="False"
+                                    Visibility="{Binding IsSourceFiltered, Converter={StaticResource BoolToVisibility}}" />
+                        </Grid>
+                    </StackPanel>
                 </Grid>
             </Grid>
         </Border>

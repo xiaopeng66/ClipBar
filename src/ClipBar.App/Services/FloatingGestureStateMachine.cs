@@ -33,9 +33,11 @@ public sealed class FloatingGestureStateMachine
         Pressed,
         Dragging,
         HoldFired,
+        HoldCanceled,
     }
 
     private const int DragSelectMinimumMs = 200;
+    private const int FiredHoldRadiusPx = 4;
 
     private readonly int _holdDurationMs;
     private readonly int _dragThresholdPx;
@@ -45,6 +47,7 @@ public sealed class FloatingGestureStateMachine
     private int _downY;
     private long _downAtMs;
     private long _dragStartedAtMs;
+    private bool _holdCancelled;
 
     public FloatingGestureStateMachine(int holdDurationMs, int dragThresholdPx)
     {
@@ -63,51 +66,71 @@ public sealed class FloatingGestureStateMachine
         _downY = y;
         _downAtMs = nowMs;
         _dragStartedAtMs = 0;
+        _holdCancelled = false;
     }
 
     /// <summary>
-    /// Pointer moved. Returns <c>true</c> the moment the press turns into a drag, so the caller
-    /// can cancel a pending hold.
+    /// Pointer moved. Returns <c>true</c> only when the independent selection threshold is
+    /// crossed. Before firing, any movement revokes the hold. Afterwards, only a known physical
+    /// screen point outside the fixed radius revokes it; a fired hold still consumes Up.
     /// </summary>
-    public bool Move(int x, int y, long nowMs)
+    public bool Move(int x, int y, long nowMs, bool movementObserved = false)
+        => Move(new ScreenPoint(x, y), nowMs, movementObserved);
+
+    internal bool Move(ScreenPoint? point, long nowMs, bool movementObserved)
     {
-        if (_state != State.Pressed)
+        if (_state is not (State.Pressed or State.HoldFired)) return false;
+        if (point is not { } position)
         {
+            // Unlocated raw movement can disprove a stationary press, but cannot establish distance.
+            if (_state == State.Pressed && movementObserved) _holdCancelled = true;
             return false;
         }
 
-        if (Math.Abs(x - _downX) <= _dragThresholdPx && Math.Abs(y - _downY) <= _dragThresholdPx)
+        var deltaX = Math.Abs((long)position.X - _downX);
+        var deltaY = Math.Abs((long)position.Y - _downY);
+        if (_state == State.HoldFired)
         {
+            // The press was stationary at firing, so its original point is also the fixed
+            // trigger point. Check the axes first to bound the squared arithmetic.
+            if (deltaX > FiredHoldRadiusPx || deltaY > FiredHoldRadiusPx
+                || deltaX * deltaX + deltaY * deltaY > FiredHoldRadiusPx * FiredHoldRadiusPx)
+            {
+                _state = State.HoldCanceled;
+            }
             return false;
         }
 
+        if (movementObserved || deltaX != 0 || deltaY != 0) _holdCancelled = true;
+        if (deltaX <= _dragThresholdPx && deltaY <= _dragThresholdPx) return false;
         _state = State.Dragging;
         _dragStartedAtMs = nowMs;
         return true;
     }
 
-    /// <summary>
-    /// Timer tick while the button is still down. Returns <see cref="GestureAction.ShowBarFromHold"/>
-    /// once, when the press has stayed inside the drag threshold for the hold duration.
-    /// <paramref name="x"/>/<paramref name="y"/> are the latest pointer position, used as the anchor.
-    /// </summary>
+    /// <summary>Observes an event position and advances the hold deadline.</summary>
     public GestureAction Tick(int x, int y, long nowMs)
     {
-        if (_state != State.Pressed)
-        {
-            return GestureAction.None;
-        }
+        Move(x, y, nowMs);
+        return Tick(nowMs, out _);
+    }
 
-        if (nowMs - _downAtMs < _holdDurationMs)
-        {
-            return GestureAction.None;
-        }
+    // A live check can disprove a stationary pending hold, but supplies neither a drag sample
+    // nor any movement for a fired hold. It cannot be attributed to a queued packet.
+    internal bool VetoPendingHoldAt(int x, int y)
+    {
+        if (!CanHold || (x == _downX && y == _downY)) return false;
+        _holdCancelled = true;
+        return true;
+    }
 
-        // Held still long enough. Keep the press recorded so the eventual Up is consumed here
-        // instead of being mistaken for a click.
+    internal GestureAction Tick(long nowMs, out ScreenPoint anchor)
+    {
+        anchor = default;
+        if (!CanHold || nowMs - _downAtMs < _holdDurationMs) return GestureAction.None;
+
         _state = State.HoldFired;
-        _downX = x;
-        _downY = y;
+        anchor = new ScreenPoint(_downX, _downY);
         return GestureAction.ShowBarFromHold;
     }
 
@@ -132,6 +155,11 @@ public sealed class FloatingGestureStateMachine
 
     /// <summary>Drops any in-flight gesture (disabled, target changed, excluded app).</summary>
     public void Reset() => _state = State.Idle;
+
+    public bool IsHoldFired => _state == State.HoldFired;
+
+    /// <summary>Only a still, not-yet-fired press may start hold preparation or show a hold bar.</summary>
+    public bool CanHold => _state == State.Pressed && !_holdCancelled;
 
     /// <summary>True while a press or drag is in flight.</summary>
     public bool IsActive => _state != State.Idle;

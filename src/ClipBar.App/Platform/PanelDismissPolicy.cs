@@ -14,6 +14,20 @@ namespace ClipBar.App.Platform;
 /// </remarks>
 public static class PanelDismissPolicy
 {
+    public static bool ShouldDetachMenuOwner(bool preventOwnerActivation, bool closedOutside)
+        => preventOwnerActivation || closedOutside;
+
+    public static bool MayAutomaticallyHide(bool isPinned, bool holdOpen = false)
+        => !isPinned && !holdOpen;
+
+    public static bool ShouldRestoreOwnerFocus(
+        bool isPinned, bool isVisible, bool allowClose, bool isCurrentSession, bool closedOutside,
+        bool preventOwnerActivation = false)
+        => !isPinned && isVisible && !allowClose && isCurrentSession && !closedOutside && !preventOwnerActivation;
+
+    public static bool UseNonActivatingFeedback(bool isPinned, bool foregroundBelongsToSelf)
+        => isPinned || !foregroundBelongsToSelf;
+
     /// <summary>
     /// True when the panel should hide: it lost activation while suppressed, it is still shown,
     /// the app is not exiting, and the interaction that ended the suppression left a foreign
@@ -25,8 +39,9 @@ public static class PanelDismissPolicy
         bool isVisible,
         bool allowClose,
         bool foregroundBelongsToSelf,
-        bool holdOpen = false)
-        => !holdOpen
+        bool holdOpen = false,
+        bool isPinned = false)
+        => MayAutomaticallyHide(isPinned, holdOpen)
            && deactivatedWhileSuppressed
            && isVisible
            && !allowClose

@@ -14,3 +14,4 @@ using System.Windows;
 // are not part of the app's public surface): the tray menu height bound (F-08) and similar
 // seams added together with their regressions.
 [assembly: InternalsVisibleTo("ClipBar.App.Tests")]
+[assembly: InternalsVisibleTo("ClipBar.UiProbe")]

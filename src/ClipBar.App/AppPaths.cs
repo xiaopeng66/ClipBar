@@ -1,4 +1,5 @@
 ﻿using System.IO;
+using ClipBar.App.Localization;
 namespace ClipBar.App;
 
 public static class AppPaths
@@ -35,8 +36,14 @@ public static class AppPaths
     /// </summary>
     public static string InstanceSuffix { get; private set; } = string.Empty;
 
-    /// <summary>Set when a requested data directory was unusable and the default was kept.</summary>
-    public static string? InitializationWarning { get; private set; }
+    private static Func<string>? _initializationWarning;
+
+    /// <summary>Formatted after settings have selected the startup language.</summary>
+    public static string? InitializationWarning
+    {
+        get => _initializationWarning?.Invoke();
+        private set => _initializationWarning = value is null ? null : () => value;
+    }
 
     /// <summary>
     /// Chooses the data directory: an explicit --data-dir wins, then an exe-adjacent
@@ -64,7 +71,8 @@ public static class AppPaths
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
-            InitializationWarning = $"数据目录路径无效（{target}）：{ex.Message}，已回退到默认目录。";
+            var details = ex.Message;
+            _initializationWarning = () => L.Format("Data.InvalidPath", target, details);
             return;
         }
 
@@ -73,7 +81,7 @@ public static class AppPaths
         // an explicit default path, migrate legacy data before the probe creates an empty target.
         if (!TryPrepareDataDirectory(fullPath, DefaultDataDirectory, LegacyDataDirectory, out var error))
         {
-            InitializationWarning = $"数据目录不可用（{fullPath}）：{error}，已回退到默认目录。";
+            _initializationWarning = () => L.Format("Data.Unavailable", fullPath, error);
             return;
         }
 
@@ -213,13 +221,44 @@ public static class AppPaths
         {
             try
             {
-                CopyDirectory(legacyDataDirectory, dataDirectory);
+                // Copy into a staging sibling and only then claim the final name: a mid-copy
+                // failure must not leave a half-written target that a retry would skip forever
+                // (F-009).
+                var staging = dataDirectory + ".migrating-" + Guid.NewGuid().ToString("N");
+                try
+                {
+                    CopyDirectory(legacyDataDirectory, staging);
+                    if (!Directory.Exists(dataDirectory))
+                    {
+                        Directory.Move(staging, dataDirectory);
+                    }
+                }
+                finally
+                {
+                    TryDeleteDirectory(staging);
+                }
             }
             catch (DirectoryNotFoundException) when (!Directory.Exists(legacyDataDirectory))
             {
                 // A parallel launch may have moved the legacy directory after our initial check.
                 // Its target now contains the migrated data, so the losing launch can continue.
             }
+        }
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // A locked leftover must not turn the migration into a failure; the next launch
+            // retries the whole move because the final name never appeared.
         }
     }
 

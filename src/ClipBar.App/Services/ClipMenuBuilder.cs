@@ -1,4 +1,5 @@
-﻿using ClipBar.Core.Models;
+﻿using ClipBar.App.Localization;
+using ClipBar.Core.Models;
 
 namespace ClipBar.App.Services;
 
@@ -31,15 +32,17 @@ public static class ClipMenuBuilder
         switch (model.Kind)
         {
             case ClipKind.Text:
-                entries.Add(new ClipMenuEntry("粘贴为纯文本", ClipMenuActionKind.PasteAsPlainText));
+                entries.Add(new ClipMenuEntry(
+                    settings.PasteOnClick ? L.Get("Menu.PlainText") : L.Get("Menu.CopyPlainText"),
+                    ClipMenuActionKind.PasteAsPlainText));
                 if (settings.ShowBingSearch && !string.IsNullOrWhiteSpace(model.Text))
                 {
-                    entries.Add(new ClipMenuEntry("用 Bing 搜索", ClipMenuActionKind.SearchWithBing));
+                    entries.Add(new ClipMenuEntry(L.Get("Menu.Bing"), ClipMenuActionKind.SearchWithBing));
                 }
 
                 break;
             case ClipKind.Image:
-                entries.Add(new ClipMenuEntry("图片另存为…", ClipMenuActionKind.SaveImageAs));
+                entries.Add(new ClipMenuEntry(L.Get("Menu.SaveImage"), ClipMenuActionKind.SaveImageAs));
                 break;
         }
 

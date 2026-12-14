@@ -23,6 +23,8 @@ public sealed class FloatingBarCoordinator : IDisposable
     private readonly PasteService _pasteService;
     private readonly Func<AppSettings> _settings;
     private readonly Func<IntPtr> _mainWindowHandle;
+    private readonly Func<IFloatingCompactListPresentation> _createListPresentation;
+    private readonly PrefetchScheduler _prefetchScheduler;
 
     /// <summary>
     /// Set by the app: true when the pointer is over the main panel's own search box. The panel is
@@ -34,28 +36,34 @@ public sealed class FloatingBarCoordinator : IDisposable
     private readonly DispatcherTimer _gestureTimer;
     private readonly DispatcherTimer _autoHideTimer;
     private readonly SelectionProbe _probe = new();
-    private readonly Func<IntPtr, Task<SelectionProbeResult>> _selectionProbe;
+    private readonly Func<IntPtr, CancellationToken, Task<SelectionProbeResult>> _selectionProbe;
     private readonly Action<ScreenPoint, IntPtr, bool> _showSelectionBar;
+    private readonly Action<FloatingActionBarWindow, ScreenPoint> _showBar;
     private readonly TextTargetGate _textGate = new();
     private readonly bool _selfElevated = Elevation.IsSelfElevated();
 
     private RawMouseInputService? _rawInput;
     private FloatingGestureStateMachine _machine = new(600, 15);
     private FloatingActionBarWindow? _bar;
-    private CompactPanelWindow? _list;
+    private IFloatingCompactListPresentation? _list;
 
     /// <summary>
     /// The list built while the bar was on screen but before the pointer reached it. Constructing
     /// the window and its first rows here keeps that cost off the hover path.
     /// </summary>
-    private CompactPanelWindow? _preparedList;
+    private IFloatingCompactListPresentation? _preparedList;
     private OutsideClickHook? _outsideClick;
     private IntPtr _target;
+    private Task<PasteOriginEvidence>? _gestureOrigin;
 
     /// <summary>Where the current bar was anchored, so the warm render can pick its monitor.</summary>
     private ScreenPoint? _lastAnchor;
 
     private long _pointerLeftAtMs;
+    private bool _buttonHoverConsumed;
+    private const long HoverClickMergeMs = 250;
+    private readonly Func<long> _inputMilliseconds;
+    private long? _hoverOpenedAtMs;
 
     /// <summary>
     /// True while the press in flight started on an editable surface. Resolved asynchronously
@@ -74,6 +82,12 @@ public sealed class FloatingBarCoordinator : IDisposable
 
     /// <summary>Invalidates delayed gate, selection and list work when a gesture or bar closes.</summary>
     private int _pressEpoch;
+    // Unlike the presentation epoch, this also advances on an ordinary Up that keeps the pair.
+    private long _buttonVersion;
+    private CancellationTokenSource _gestureCancellation = new();
+    // Hold-only warm-up can be canceled without discarding the independent drag/UIA verdict.
+    private CancellationTokenSource? _warmUpCancellation;
+    private readonly CancellationTokenSource _lifetimeCancellation = new();
 
     /// <summary>
     /// True while the bar/list belong to a gesture that started in ClipBar's own search box.
@@ -95,6 +109,8 @@ public sealed class FloatingBarCoordinator : IDisposable
     /// query. Cancelled with the bar.
     /// </summary>
     private Task<IReadOnlyList<ClipItem>>? _prefetch;
+    private Task<IFloatingCompactListPresentation?>? _preparation;
+    private CancellationTokenSource? _expandCancellation;
 
     /// <summary>
     /// A bar built at startup, waiting for the first gesture. It holds no data, so keeping it is
@@ -125,19 +141,42 @@ public sealed class FloatingBarCoordinator : IDisposable
         Func<bool>? isPointerOverOwnTextInput,
         Func<ClipItem, bool>? insertIntoOwnTextInput,
         Func<IDisposable>? suppressPanelHide,
-        Func<IntPtr, Task<SelectionProbeResult>>? selectionProbe,
+        Func<IntPtr, CancellationToken, Task<SelectionProbeResult>>? selectionProbe,
         Action<ScreenPoint, IntPtr, bool>? selectionBarShown)
+        : this(repository, pasteService, settings, mainWindowHandle, isPointerOverOwnTextInput,
+            insertIntoOwnTextInput, suppressPanelHide, selectionProbe, selectionBarShown, createListPresentation: null)
+    {
+    }
+
+    internal FloatingBarCoordinator(
+        IClipRepository repository,
+        PasteService pasteService,
+        Func<AppSettings> settings,
+        Func<IntPtr> mainWindowHandle,
+        Func<bool>? isPointerOverOwnTextInput,
+        Func<ClipItem, bool>? insertIntoOwnTextInput,
+        Func<IDisposable>? suppressPanelHide,
+        Func<IntPtr, CancellationToken, Task<SelectionProbeResult>>? selectionProbe,
+        Action<ScreenPoint, IntPtr, bool>? selectionBarShown,
+        Func<IFloatingCompactListPresentation>? createListPresentation,
+        Action<FloatingActionBarWindow, ScreenPoint>? showBar = null,
+        Func<long>? inputMilliseconds = null)
     {
         _repository = repository;
+        _inputMilliseconds = inputMilliseconds ?? (() => _clock.ElapsedMilliseconds);
+        _prefetchScheduler = new PrefetchScheduler(repository);
         _pasteService = pasteService;
         _settings = settings;
         _mainWindowHandle = mainWindowHandle;
+        _createListPresentation = createListPresentation
+            ?? (() => new WpfFloatingCompactListPresentation(_repository, _pasteService, _settings));
         _isPointerOverOwnTextInput = isPointerOverOwnTextInput;
         _insertIntoOwnTextInput = insertIntoOwnTextInput;
         _suppressPanelHide = suppressPanelHide;
-        _selectionProbe = selectionProbe ?? (target => _probe.TryGetSelectionAsync(target, allowClipboardFallback: true));
+        _selectionProbe = selectionProbe ?? _probe.TryGetAutomaticSelectionAsync;
         _showSelectionBar = selectionBarShown ?? ((point, target, ownTarget) =>
             ShowBar(point, fromHold: false, target, ownTarget));
+        _showBar = showBar ?? ((bar, point) => bar.ShowAt(point));
 
         // One frame at 60 Hz: the hold fires on the first tick after its threshold, so the tick
         // interval used to add up to 40 ms to every long-press. Runs only while a button is held
@@ -177,7 +216,7 @@ public sealed class FloatingBarCoordinator : IDisposable
 
         _rawInput.LeftButtonDown += OnLeftButtonDown;
         _rawInput.LeftButtonUp += OnLeftButtonUp;
-        _rawInput.DragMoved += OnDragMoved;
+        _rawInput.HeldMovementObserved += OnHeldMovementObserved;
         _rawInput.PointerMoved += OnPointerMoved;
         AppLog.Write("Floating bar: listening");
 
@@ -205,8 +244,9 @@ public sealed class FloatingBarCoordinator : IDisposable
     {
         try
         {
+            var cancellationToken = _lifetimeCancellation.Token;
             // The trivially reachable case first: startup itself must not get slower.
-            await Task.Delay(800).ConfigureAwait(true);
+            await Task.Delay(800, cancellationToken).ConfigureAwait(true);
 
             // Let the tray and the panel finish whatever startup work they have queued.
             await Dispatcher.Yield(DispatcherPriority.Background);
@@ -216,9 +256,11 @@ public sealed class FloatingBarCoordinator : IDisposable
                 return;
             }
 
-            // 1. The database's first query: opening the file and preparing the statements.
-            var rows = await PrefetchRowsAsync().ConfigureAwait(true);
-            if (_disposed || _bar is not null || _list is not null)
+            // Startup uses the same actual running slot as gestures, not a separate warm-up lane.
+            var epoch = _pressEpoch;
+            var rows = await PrefetchRowsAsync(cancellationToken).ConfigureAwait(true);
+            if (_disposed || cancellationToken.IsCancellationRequested || epoch != _pressEpoch
+                || _bar is not null || _list is not null)
             {
                 return;
             }
@@ -243,11 +285,20 @@ public sealed class FloatingBarCoordinator : IDisposable
             //    instance.
             var anchor = PointerAnchor();
             var list = CreateListWindow();
-            await list.PrepareAsync(IntPtr.Zero, rows).ConfigureAwait(true);
-            list.WarmRender(anchor);
-            list.Close();
+            try
+            {
+                await list.PrepareAsync(IntPtr.Zero, rows).ConfigureAwait(true);
+                if (_disposed || cancellationToken.IsCancellationRequested || epoch != _pressEpoch
+                    || _bar is not null || _list is not null) return;
+                list.WarmRender(anchor);
+            }
+            finally { list.Close(); }
 
             AppLog.Write("Floating bar: prewarmed");
+        }
+        catch (OperationCanceledException)
+        {
+            // A superseded startup subscription or application shutdown is not a UI failure.
         }
         catch (Exception ex)
         {
@@ -276,35 +327,39 @@ public sealed class FloatingBarCoordinator : IDisposable
         _machine = new FloatingGestureStateMachine(settings.HoldDurationMs, settings.DragThresholdPx);
     }
 
-    private void OnLeftButtonDown(ScreenPoint point)
+    private void OnLeftButtonDown(ScreenPoint? eventPoint)
     {
-        if (_disposed)
+        if (_disposed) return;
+        var buttonVersion = ++_buttonVersion;
+        if (eventPoint is not { } point)
         {
+            // No anchor or reliable hit test. End any pending press without guessing which
+            // window was clicked; an existing pair can still follow its normal close policy.
+            _machine.Reset();
+            _pressGateResolved = false;
+            _gestureTimer.Stop();
+            if (_bar is null) CloseBar();
             return;
         }
-
 
         // A press inside the floating pair belongs to those windows (clicking a row to paste).
-        // Treating it as a new gesture used to close the list before the click could land.
-        if (IsInside(_bar, point.X, point.Y) || IsInside(_list, point.X, point.Y))
-        {
-            return;
-        }
+        if (IsInside(_bar, point.X, point.Y) || IsInside(_list?.NativeWindow, point.X, point.Y)) return;
 
         var foreground = NativeMethods.GetForegroundWindow();
         var inOwnTextInput = _isPointerOverOwnTextInput?.Invoke() == true;
-        if (!inOwnTextInput && !IsUsableTarget(foreground))
-        {
-            _machine.Reset();
-            return;
-        }
+        var usable = inOwnTextInput || IsUsableTarget(foreground);
+        if (_disposed || buttonVersion != _buttonVersion) return;
 
-        // Pasted into by direct insertion, not Ctrl+V: the target is this process, and a
-        // keystroke aimed at ourselves would be refused by PasteService's self-paste guard.
+        // Even a rejected press invalidates the previous probe. Close can reenter: a newer edge
+        // or presentation epoch must not be overwritten when this older Down resumes.
+        _machine.Reset();
+        var epoch = unchecked(_pressEpoch + 1);
+        CloseBar();
+        if (!usable || _disposed || buttonVersion != _buttonVersion || epoch != _pressEpoch) return;
+
+        // Pasted into by direct insertion, not Ctrl+V: PasteService refuses self-paste.
         _targetIsOwnTextInput = inOwnTextInput;
         _target = foreground;
-        CloseBar();
-        var epoch = ++_pressEpoch;
 
         // Two-stage gate. The pointer's shape is read right here and is cheap: a standard
         // non-text cursor ends the gesture with no cross-process call at all. Only an I-beam or
@@ -317,8 +372,7 @@ public sealed class FloatingBarCoordinator : IDisposable
         _prepareKicked = false;
         _machine.Down(point.X, point.Y, _clock.ElapsedMilliseconds);
 
-        // The hold is detected by polling the pointer, so the timer runs exactly while a press is
-        // in flight and stops again on release.
+        // The timer advances the deadline; queued input supplies movement and ends the press.
         _gestureTimer.Start();
 
         if (cursor == CursorShapeKind.KnownNonText)
@@ -330,8 +384,41 @@ public sealed class FloatingBarCoordinator : IDisposable
 
         var x = point.X;
         var y = point.Y;
-        _ = ResolveTextTargetAsync(cursor, x, y, epoch, inOwnTextInput);
+        var gate = ResolveTextTargetAsync(cursor, x, y, epoch, inOwnTextInput);
+        _gestureOrigin = CaptureGestureOriginAsync(epoch, foreground, inOwnTextInput, gate, _gestureCancellation.Token);
     }
+
+    private async Task<PasteOriginEvidence> CaptureGestureOriginAsync(int epoch, IntPtr target,
+        bool ownTextInput, Task textGate, CancellationToken token)
+    {
+        bool Current() => !token.IsCancellationRequested && IsCurrentGesture(epoch, target, ownTextInput);
+        // Raw input only supplied the locally observed root. Native field observations and the
+        // bounded virtual worker start outside WndProc, never during an input callback/prewarm.
+        await Dispatcher.Yield(DispatcherPriority.Input);
+        if (!Current()) return PasteOriginEvidence.Refused(PasteFailure.SessionCancelled, Current);
+        if (ownTextInput) return PasteOriginEvidence.Refused(PasteFailure.NoTarget, Current);
+        uint sequence = 0;
+        try
+        {
+            sequence = _pasteService.ClipboardSequence;
+            var origin = _pasteService.SnapshotForeground();
+            if (origin.Window != target) return PasteOriginEvidence.Refused(PasteFailure.ForegroundChanged, Current, sequence);
+            if (!PasteTarget.HasVerifiedFocus(PasteTarget.Capture(origin, (uint)Environment.ProcessId)))
+            {
+                // The point gate and proof share one bounded provider slot. Do not race our own
+                // gate/selection worker or recapture a different field later when expanding.
+                await textGate.WaitAsync(token).ConfigureAwait(true);
+                if (!Current()) return PasteOriginEvidence.Refused(PasteFailure.SessionCancelled, Current, sequence);
+            }
+            return await _pasteService.CaptureOriginAsync(origin, Current, token, sequence).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException) { return PasteOriginEvidence.Refused(PasteFailure.SessionCancelled, Current, sequence); }
+        catch { return PasteOriginEvidence.Refused(PasteFailure.EnvironmentUnavailable, Current, sequence); }
+    }
+
+    private Task<PasteOriginEvidence> GestureOrigin(int epoch, IntPtr target, bool ownTextInput)
+        => _gestureOrigin ?? Task.FromResult(PasteOriginEvidence.Refused(PasteFailure.NoTarget,
+            () => IsCurrentGesture(epoch, target, ownTextInput)));
 
     /// <summary>
     /// Resolves whether the current press started on an editable surface. Our own panel answers
@@ -350,7 +437,8 @@ public sealed class FloatingBarCoordinator : IDisposable
         {
             try
             {
-                isTextTarget = await _textGate.IsTextTargetAsync(cursor, x, y).ConfigureAwait(true);
+                var cancellationToken = _gestureCancellation.Token;
+                isTextTarget = await _textGate.IsTextTargetAsync(cursor, x, y, cancellationToken).ConfigureAwait(true);
             }
             catch (Exception ex)
             {
@@ -381,76 +469,90 @@ public sealed class FloatingBarCoordinator : IDisposable
     /// </summary>
     private void OnPointerMoved(ScreenPoint point)
     {
-        if (_disposed || _bar is not { IsExpanded: false } bar)
+        if (_disposed || _bar is not { } bar)
         {
             return;
         }
 
-        if (bar.IsPointerOverButton)
+        OnButtonHoverObserved(bar, bar.IsPointerOverButton);
+    }
+
+    // Both raw pointer packets and the stationary-pointer poll report the same native hit test.
+    // Failure does not create another hover intent: only leaving/re-entering or an explicit
+    // clipboard request may retry, even when the failed expand resets IsExpanded.
+    private void OnButtonHoverObserved(FloatingActionBarWindow bar, bool isPointerOverButton)
+    {
+        if (_disposed || !ReferenceEquals(_bar, bar)) return;
+        if (!isPointerOverButton)
         {
-            OnClipboardRequested(bar);
+            _buttonHoverConsumed = false;
+            _hoverOpenedAtMs = null;
+            return;
+        }
+        if (_buttonHoverConsumed) return;
+        _buttonHoverConsumed = true;
+        if (!bar.IsExpanded)
+        {
+            _hoverOpenedAtMs = _inputMilliseconds();
+            ExpandList(bar);
         }
     }
 
-    private void OnDragMoved(ScreenPoint point)
+    private void OnHeldMovementObserved(ScreenPoint? point, bool movementObserved)
+    {
+        if (_disposed) return;
+        var couldHold = _machine.CanHold;
+        var firedHold = _machine.IsHoldFired;
+        _machine.Move(point, _clock.ElapsedMilliseconds, movementObserved);
+        if (firedHold && !_machine.IsHoldFired)
+        {
+            // Revoke state first, then synchronously close this hold's pair. CloseBar advances
+            // its epoch and cancels pending Show/list/gate work before a continuation can run.
+            CloseBar();
+        }
+        else if (couldHold && !_machine.CanHold)
+        {
+            CancelHoldPreparation();
+        }
+    }
+
+    private void CancelHoldPreparation()
+    {
+        var bar = _bar;
+        var lists = DetachList(keepPrepared: false);
+        CancelAndDispose(DetachWarmUp());
+        CloseDetachedList(lists, bar);
+    }
+
+    private void OnLeftButtonUp(ScreenPoint? eventPoint)
     {
         if (_disposed)
         {
             return;
         }
 
-        _machine.Move(point.X, point.Y, _clock.ElapsedMilliseconds);
-    }
-
-    private void OnLeftButtonUp(ScreenPoint point)
-    {
-        if (_disposed)
-        {
-            return;
-        }
-
+        var buttonVersion = ++_buttonVersion;
         _gestureTimer.Stop();
-        var action = _machine.Up(_clock.ElapsedMilliseconds, out var anchorX, out var anchorY);
-        var resolved = _pressGateResolved;
-        var textTarget = _pressIsTextTarget;
+        var action = _machine.Up(_clock.ElapsedMilliseconds, out _, out _);
+        var canProbe = _pressGateResolved && _pressIsTextTarget;
         _pressGateResolved = false;
-
-        if (action != FloatingGestureStateMachineActionProbe)
-        {
-            // The press ended without a drag-select. Only a press that produced no bar at all
-            // leaves a useless warm-up behind: a hold that fired has a bar on screen and is
-            // about to need exactly that list on hover.
-            if (_bar is null)
-            {
-                CloseBar();
-            }
-
-            return;
-        }
-
-        // The machine consumed the gesture; a press that ended before its gate verdict landed is
-        // dropped rather than guessed. A drag over a non-editable surface never had selection
-        // semantics anyway.
-        if (!_settings().InvokeOnDrag || !resolved || !textTarget)
-        {
-            if (_bar is null)
-            {
-                CloseBar();
-            }
-
-            return;
-        }
-
+        var epoch = _pressEpoch;
         var target = _target;
         var ownTextInput = _targetIsOwnTextInput;
-        var epoch = _pressEpoch;
-        var x = point.X;
-        var y = point.Y;
-        _ = ProbeAndShowAsync(target, x, y, epoch, ownTextInput);
-    }
 
-    /// <summary>Alias so the machine's action name stays readable at the call site.</summary>
-    private const GestureAction FloatingGestureStateMachineActionProbe = GestureAction.ProbeSelection;
+        if (action == GestureAction.ProbeSelection && canProbe && eventPoint is { } point
+            && _settings().InvokeOnDrag)
+        {
+            if (buttonVersion == _buttonVersion)
+                _ = ProbeAndShowAsync(target, point.X, point.Y, epoch, ownTextInput);
+            return;
+        }
+
+        // An ordinary hold release leaves the bar and its warm rows available on hover.
+        // An unmatched Up still ends the press, but cannot provide a selection anchor.
+        if (buttonVersion == _buttonVersion && IsCurrentGesture(epoch, target, ownTextInput) && _bar is null)
+            CloseBar();
+    }
 
     /// <summary>
     /// How long a press must last before the list warm-up starts. Below the 600 ms hold so the
@@ -459,59 +561,58 @@ public sealed class FloatingBarCoordinator : IDisposable
     private const long PrepareLeadMs = 220;
 
     private void OnGestureTick()
+        => AdvanceGestureTick(static () => NativeMethods.GetCursorPos(out var point)
+            ? new ScreenPoint(point.X, point.Y) : null);
+
+    private void AdvanceGestureTick(Func<ScreenPoint?> readPendingHoldPoint)
     {
-        if (_disposed)
-        {
-            return;
-        }
+        if (_disposed) return;
+        var machine = _machine;
+        var epoch = _pressEpoch;
+        var target = _target;
+        var ownTextInput = _targetIsOwnTextInput;
 
-        if (!NativeMethods.GetCursorPos(out var point))
+        // Input priority waits behind pending native input in WPF. A live observation may
+        // veto a not-yet-fired hold (e.g. a cursor warp), but is never a held/drag sample.
+        if (machine.CanHold)
         {
-            return;
+            // Skip this tick without canceling the press; a later valid observation can fire it.
+            if (readPendingHoldPoint() is not { } current) return;
+            if (machine.VetoPendingHoldAt(current.X, current.Y)) CancelHoldPreparation();
         }
+        if (!IsCurrentGesture(epoch, target, ownTextInput) || !_pressGateResolved || !_pressIsTextTarget) return;
 
-        // Wait for the gate's verdict before advancing the machine: Tick consumes the hold state
-        // and returns ShowBarFromHold exactly once, so ticking early would burn the gesture on a
-        // press that then turns out not to be over a text field. The verdict normally lands in a
-        // few milliseconds, well inside the hold duration.
-        if (!_pressGateResolved)
-        {
-            return;
-        }
-
-        if (!_pressIsTextTarget)
-        {
-            // Not an editable surface: the machine was already reset when the verdict arrived.
-            return;
-        }
-
-        // Start building the list once the press looks like a hold. Doing it here — while the
-        // pointer is down and still — keeps the work off the moment the bar appears, which is
-        // exactly when the user starts moving towards it. A plain click never reaches this
-        // threshold, so no list is built for it.
-        if (!_prepareKicked && _clock.ElapsedMilliseconds - _pressAtMs >= PrepareLeadMs)
+        // Start building the list before the hold deadline, off the show/hover path.
+        if (!_prepareKicked && (machine.CanHold || _bar is not null)
+            && _clock.ElapsedMilliseconds - _pressAtMs >= PrepareLeadMs)
         {
             _prepareKicked = true;
-            _prefetch ??= PrefetchRowsAsync();
-            _ = PrepareListAsync(_pressEpoch, _target, _targetIsOwnTextInput);
+            _ = PrepareListAsync(epoch, target, ownTextInput);
         }
 
-        var action = _machine.Tick(point.X, point.Y, _clock.ElapsedMilliseconds);
-        if (action != GestureAction.ShowBarFromHold)
+        if (IsCurrentGesture(epoch, target, ownTextInput) && ReferenceEquals(machine, _machine)
+            && machine.Tick(_clock.ElapsedMilliseconds, out var anchor) == GestureAction.ShowBarFromHold)
         {
-            return;
+            ShowBar(anchor, fromHold: true);
         }
-
-
-        ShowBar(new ScreenPoint(point.X, point.Y), fromHold: true);
     }
 
     private async Task ProbeAndShowAsync(IntPtr target, int x, int y, int epoch, bool ownTextInput)
     {
+        if (!IsCurrentGesture(epoch, target, ownTextInput)) return;
+        var cancellationToken = _gestureCancellation.Token;
         SelectionProbeResult result;
         try
         {
-            result = await _selectionProbe(target).ConfigureAwait(true);
+            // Finish the gesture's proof before starting another bounded UIA operation.
+            if (_gestureOrigin is { } origin)
+                await origin.WaitAsync(cancellationToken).ConfigureAwait(true);
+            if (!IsCurrentGesture(epoch, target, ownTextInput) || cancellationToken.IsCancellationRequested) return;
+            result = await _selectionProbe(target, cancellationToken).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return;
         }
         catch (Exception ex)
         {
@@ -519,11 +620,16 @@ public sealed class FloatingBarCoordinator : IDisposable
             return;
         }
 
-        if (!result.HasText || !IsCurrentGesture(epoch, target, ownTextInput))
+        if (cancellationToken.IsCancellationRequested || !result.HasText || !IsCurrentGesture(epoch, target, ownTextInput))
         {
             return;
         }
 
+        // Focus is re-verified where it matters: the clipboard fallback checks the foreground
+        // before pressing Ctrl+C and again before accepting the copy, and the paste handoff
+        // re-checks the frozen target's identity, foreground and clipboard generation before any
+        // keystroke. Gating the bar itself on the live foreground here would also suppress a
+        // legitimate result whenever the user glances at another window mid-probe.
         _showSelectionBar(new ScreenPoint(x, y), target, ownTextInput);
     }
 
@@ -538,48 +644,51 @@ public sealed class FloatingBarCoordinator : IDisposable
 
     private void ShowBar(ScreenPoint point, bool fromHold, IntPtr target, bool ownTextInput)
     {
-        // A gesture that started in ClipBar's own search box targets this process; the usability
-        // guard rejects our own windows, but that check only exists to stop pasting into ourselves
-        // by accident. This path is deliberate, and the row click inserts text directly.
-        if (_disposed || (!ownTextInput && !IsUsableTarget(target)))
-        {
-            return;
-        }
+        var epoch = _pressEpoch;
+        var machine = _machine;
+        bool MayPublish() => IsCurrentGesture(epoch, target, ownTextInput)
+            && (!fromHold || (ReferenceEquals(machine, _machine) && machine.IsHoldFired));
 
-        // keepWarmUp: the list was built during the hold for this very gesture; closing it here
-        // would throw that work away and build it again.
+        // Own search-box gestures insert directly, so only other targets need the paste gate.
+        if (_disposed || (!ownTextInput && !IsUsableTarget(target)) || !MayPublish()) return;
+
+        // This preserves the epoch and the list already building for this press. Close, settings,
+        // construction and panel suppression can all reenter before the native show boundary.
         CloseBar(keepWarmUp: true);
+        if (!MayPublish()) return;
+        if (!_settings().NativeFloatingEnabled || !MayPublish()) return;
 
-        var settings = _settings();
-        if (!settings.NativeFloatingEnabled)
+        var bar = _preparedBar;
+        _preparedBar = null;
+        bar ??= new FloatingActionBarWindow();
+        if (!MayPublish())
         {
+            bar.Close();
             return;
         }
 
-        if (!ownTextInput)
-        {
-            CompactPanelWindow.RememberTarget(target);
-        }
-
-        // Take the bar built at startup if there is one: its handle, template and layout are
-        // already done, so the press only pays for parking and showing it.
-        var bar = _preparedBar ?? new FloatingActionBarWindow();
-        _preparedBar = null;
         TrackBar(bar);
         _lastAnchor = point;
-        _prefetch ??= PrefetchRowsAsync();
         _pointerLeftAtMs = 0;
+        // Once tracked, a normal Up can happen during Show without revoking this pair.
+        bool OwnsBar() => IsCurrentGesture(epoch, target, ownTextInput) && ReferenceEquals(_bar, bar);
+        _ = GetGestureRowsAsync(epoch, target, ownTextInput, WarmUpToken);
+        if (!OwnsBar()) return;
 
-        // The panel's click-outside hook treats these popups as "outside". Hold the panel open
-        // for the pair's lifetime; otherwise a gesture that started in its own search box would
-        // hide the panel before the chosen row could be inserted.
         if (ownTextInput)
         {
-            _panelHold?.Dispose();
-            _panelHold = _suppressPanelHide?.Invoke();
+            var panelHold = _suppressPanelHide?.Invoke();
+            if (!OwnsBar())
+            {
+                panelHold?.Dispose();
+                return;
+            }
+            _panelHold = panelHold;
         }
 
-        bar.ShowAt(point);
+        _showBar(bar, point);
+        // A crossing during Show already invalidated this pair. Never restart its work.
+        if (!OwnsBar()) return;
         InstallOutsideClickHook();
         _autoHideTimer.Start();
 
@@ -610,7 +719,22 @@ public sealed class FloatingBarCoordinator : IDisposable
     private void TrackBar(FloatingActionBarWindow bar)
     {
         _bar = bar;
-        bar.ClipboardRequested += OnClipboardRequested;
+        _buttonHoverConsumed = false;
+        _hoverOpenedAtMs = null;
+
+        bar.InputMilliseconds = _inputMilliseconds;
+        bar.ClipboardRequested += sender =>
+        {
+            if (ReferenceEquals(_bar, sender) && sender.IsExpanded && sender.RequestMouseDownAtMs is { } pressed
+                && _hoverOpenedAtMs is { } opened && pressed - opened <= HoverClickMergeMs)
+            {
+                // A poll can also observe entry during the press. In either order the first
+                // click confirms that opening. The next one toggles even while rows are pending.
+                _hoverOpenedAtMs = null;
+                return;
+            }
+            OnClipboardRequested(sender);
+        };
         bar.Closed += (_, _) =>
         {
             if (!ReferenceEquals(_bar, bar))
@@ -631,113 +755,111 @@ public sealed class FloatingBarCoordinator : IDisposable
     private Task PrepareListAsync()
         => PrepareListAsync(_pressEpoch, _target, _targetIsOwnTextInput);
 
-    private async Task PrepareListAsync(int epoch, IntPtr target, bool ownTextInput)
+    private Task PrepareListAsync(int epoch, IntPtr target, bool ownTextInput)
+        => GetPreparedListAsync(epoch, target, ownTextInput);
+
+    private Task<IFloatingCompactListPresentation?> GetPreparedListAsync(int epoch, IntPtr target, bool ownTextInput)
     {
-        CompactPanelWindow? list = null;
+        if (!IsCurrentGesture(epoch, target, ownTextInput))
+            return Task.FromResult<IFloatingCompactListPresentation?>(null);
+        if (_preparation is { } existing) return existing;
+        // Publish the shared preparation before any possibly reentrant repository/window code.
+        var completion = new TaskCompletionSource<IFloatingCompactListPresentation?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _preparation = completion.Task;
+        _ = CompletePreparationAsync(completion, epoch, target, ownTextInput, WarmUpToken);
+        return completion.Task;
+    }
+
+    private async Task CompletePreparationAsync(TaskCompletionSource<IFloatingCompactListPresentation?> completion,
+        int epoch, IntPtr target, bool ownTextInput, CancellationToken cancellationToken)
+    {
+        try
+        {
+            completion.SetResult(await PrepareListCoreAsync(epoch, target, ownTextInput, cancellationToken).ConfigureAwait(true));
+        }
+        catch (Exception ex)
+        {
+            completion.SetException(ex);
+        }
+    }
+
+    private async Task<IFloatingCompactListPresentation?> PrepareListCoreAsync(
+        int epoch, IntPtr target, bool ownTextInput, CancellationToken cancellationToken)
+    {
+        IFloatingCompactListPresentation? list = null;
         var listClosed = false;
         try
         {
-            IReadOnlyList<ClipItem>? rows = null;
-            if (_prefetch is { } prefetch)
-            {
-                rows = await prefetch.ConfigureAwait(true);
-            }
-
-            // Preparation starts during the hold, before the bar exists. A closed/replaced gesture
-            // must not create a window from the old query when it eventually completes.
-            if (!IsCurrentGesture(epoch, target, ownTextInput) || _list is not null)
-            {
-                return;
-            }
+            var prefetch = GetGestureRowsAsync(epoch, target, ownTextInput, cancellationToken);
+            var rows = await prefetch.WaitAsync(cancellationToken).ConfigureAwait(true);
+            if (cancellationToken.IsCancellationRequested || !IsCurrentGesture(epoch, target, ownTextInput))
+                return null;
+            if (_list is not null) return _list;
+            if (_preparedList is not null) return _preparedList;
 
             list = CreateListWindow();
             list.Closed += (_, _) => listClosed = true;
-            _preparedList = list;
-            await list.PrepareAsync(target, rows).ConfigureAwait(true);
-
-            // The bar may already be on screen by now; warm the render so the hover is instant.
-            // Uses the bar's anchor, i.e. the point the list will appear near.
-            var stillOwned = ReferenceEquals(_preparedList, list) || ReferenceEquals(_list, list);
-            if (!IsCurrentGesture(epoch, target, ownTextInput) || !stillOwned)
+            if (cancellationToken.IsCancellationRequested || !IsCurrentGesture(epoch, target, ownTextInput))
             {
-                if (ReferenceEquals(_preparedList, list))
-                {
-                    _preparedList = null;
-                }
-
-                if (!listClosed)
-                {
-                    try
-                    {
-                        list.Close();
-                    }
-                    catch (Exception ex)
-                    {
-                        AppLog.Error("Close stale prepared floating list", ex);
-                    }
-                }
-
-                return;
+                list.Close();
+                return null;
+            }
+            _preparedList = list;
+            list.SetPasteContext(GestureOrigin(epoch, target, ownTextInput), sender: null);
+            // Always pass resolved rows. Compact's legacy null-payload query is not used here.
+            await list.PrepareAsync(target, rows).ConfigureAwait(true);
+            var stillOwned = ReferenceEquals(_preparedList, list) || ReferenceEquals(_list, list);
+            if (cancellationToken.IsCancellationRequested || !IsCurrentGesture(epoch, target, ownTextInput) || !stillOwned)
+            {
+                if (ReferenceEquals(_preparedList, list)) _preparedList = null;
+                if (!listClosed) list.Close();
+                return null;
             }
 
             if (ReferenceEquals(_preparedList, list) && _bar is not null && _lastAnchor is { } anchor)
-            {
                 list.WarmRender(anchor);
-            }
+            return list;
+        }
+        catch (OperationCanceledException)
+        {
+            // Closing a gesture cancels its subscription; an uncancelable query keeps its actual slot.
         }
         catch (Exception ex)
         {
             AppLog.Error("Prepare floating list", ex);
-            if (list is not null && !listClosed)
-            {
-                if (ReferenceEquals(_preparedList, list))
-                {
-                    _preparedList = null;
-                }
-
-                if (ReferenceEquals(_list, list))
-                {
-                    _list = null;
-                    if (_bar is not null)
-                    {
-                        _bar.IsExpanded = false;
-                    }
-                }
-
-                try
-                {
-                    list.Close();
-                }
-                catch (Exception closeException)
-                {
-                    AppLog.Error("Close failed prepared floating list", closeException);
-                }
-            }
         }
+
+        if (list is not null && !listClosed)
+        {
+            if (ReferenceEquals(_preparedList, list)) _preparedList = null;
+            if (ReferenceEquals(_list, list))
+            {
+                _list = null;
+                if (_bar is not null) _bar.IsExpanded = false;
+            }
+            try { list.Close(); }
+            catch (Exception ex) { AppLog.Error("Close failed prepared floating list", ex); }
+        }
+        return null;
     }
 
-    private CompactPanelWindow CreateListWindow()
+    private IFloatingCompactListPresentation CreateListWindow()
     {
-        var list = new CompactPanelWindow(_repository, _pasteService, _settings)
-        {
-            // Owned from creation: the coordinator decides when it closes, including the window
-            // that is only prepared and never shown.
-            ManagedByCoordinator = true,
-        };
+        // Default construction still creates the same coordinator-managed compact window.
+        var list = _createListPresentation();
         list.Closed += (_, _) =>
         {
             if (ReferenceEquals(_list, list))
             {
                 _list = null;
-                if (_bar is not null)
-                {
-                    _bar.IsExpanded = false;
-                }
+                _preparation = null;
+                if (_bar is not null) _bar.IsExpanded = false;
             }
 
             if (ReferenceEquals(_preparedList, list))
             {
                 _preparedList = null;
+                _preparation = null;
             }
         };
         return list;
@@ -745,48 +867,297 @@ public sealed class FloatingBarCoordinator : IDisposable
 
     private void OnClipboardRequested(FloatingActionBarWindow bar)
     {
-        if (_disposed || _list is { IsVisible: true })
+        // An already-queued request from a closed instance cannot toggle the next pair.
+        if (_disposed || !ReferenceEquals(_bar, bar)) return;
+        // A click/keyboard request also consumes the current hover, so its failure or explicit
+        // close cannot be immediately undone by the next stationary-pointer observation.
+        _buttonHoverConsumed = true;
+        _hoverOpenedAtMs = null;
+        if (_list is { IsVisible: true } || _expandCancellation is not null)
         {
-            // A second request while the list is open closes it (click acts as a toggle).
+            // A second click also cancels an expand that is still waiting for the shared rows.
             CloseList();
             bar.IsExpanded = false;
             return;
         }
 
-        // Reuse the window prepared when the bar appeared; a hover that beat the preparation
-        // falls back to a fresh window, which is the old (slower) path but still correct.
-        var list = _preparedList ?? CreateListWindow();
-        _preparedList = null;
-        _list = list;
+        ExpandList(bar);
+    }
+
+    private void ExpandList(FloatingActionBarWindow bar)
+    {
+        // Only a new explicit expand retires a failed owner. Successful rows and live work stay
+        // shared; replacement queries must re-enter the scheduler rather than bypass its slot.
+        if (_prefetch is { IsFaulted: true } or { IsCanceled: true })
+        {
+            _prefetch = null;
+            _preparation = null;
+        }
+        else if (_preparation is { IsCompletedSuccessfully: true } preparation && preparation.Result is null)
+        {
+            _preparation = null;
+        }
+
+        var epoch = _pressEpoch;
+        var target = _target;
+        var ownTextInput = _targetIsOwnTextInput;
+        var expansion = CancellationTokenSource.CreateLinkedTokenSource(_gestureCancellation.Token);
+        _expandCancellation = expansion;
         bar.IsExpanded = true;
-        _ = ShowListAsync(list, bar);
+        _ = ShowListAsync(bar, epoch, target, ownTextInput, expansion);
     }
 
-    /// <summary>Warms the row list while the pointer travels to the bar.</summary>
-    private async Task<IReadOnlyList<ClipItem>> PrefetchRowsAsync()
+    /// <summary>Freeze the query key before awaiting; startup and gestures use the same scheduler.</summary>
+    private Task<IReadOnlyList<ClipItem>> PrefetchRowsAsync(CancellationToken cancellationToken)
     {
-        var limit = Math.Clamp(_settings().MaxItems, 10, 5000);
-        return await _repository
-            .QueryAsync(ClipFilter.All, search: null, limit: limit)
-            .ConfigureAwait(true);
+        const int historyQueryLimit = 5000;
+        return _prefetchScheduler.SubscribeAsync(historyQueryLimit, cancellationToken);
     }
 
-    private async Task ShowListAsync(CompactPanelWindow list, FloatingActionBarWindow bar)
+    private Task<IReadOnlyList<ClipItem>> GetGestureRowsAsync(int epoch, IntPtr target, bool ownTextInput,
+        CancellationToken cancellationToken)
     {
+        if (_prefetch is { } existing) return existing;
+        var rows = PrefetchRowsAsync(cancellationToken);
+        if (!cancellationToken.IsCancellationRequested && IsCurrentGesture(epoch, target, ownTextInput))
+            _prefetch ??= rows;
+        return rows;
+    }
+
+    private async Task ShowListAsync(FloatingActionBarWindow bar, int epoch, IntPtr target,
+        bool ownTextInput, CancellationTokenSource expansion)
+    {
+        var cancellationToken = expansion.Token;
+        bool IsCurrentExpand() => !cancellationToken.IsCancellationRequested
+            && IsCurrentGesture(epoch, target, ownTextInput) && ReferenceEquals(_bar, bar)
+            && ReferenceEquals(_expandCancellation, expansion);
         try
         {
-            var ownTarget = _targetIsOwnTextInput ? _insertIntoOwnTextInput : null;
             var started = _clock.ElapsedMilliseconds;
-            await list
-                .ShowBelowAsync(bar, _target, preloaded: null, ownTarget)
-                .ConfigureAwait(true);
+            var prefetch = GetGestureRowsAsync(epoch, target, ownTextInput, WarmUpToken);
+            var rows = await prefetch.WaitAsync(cancellationToken).ConfigureAwait(true);
+            if (!IsCurrentExpand()) return;
+            var list = await GetPreparedListAsync(epoch, target, ownTextInput)
+                .WaitAsync(cancellationToken).ConfigureAwait(true);
+            if (list is null || !IsCurrentExpand()) return;
+            if (ReferenceEquals(_preparedList, list)) _preparedList = null;
+            _list = list;
+            bool CurrentPair() => IsCurrentGesture(epoch, target, ownTextInput)
+                && ReferenceEquals(_bar, bar) && ReferenceEquals(_list, list);
+            var sender = FloatingPasteSender.Create(bar, list.NativeWindow, CurrentPair);
+            list.SetPasteContext(GestureOrigin(epoch, target, ownTextInput), sender);
+            if (!IsCurrentExpand() || !CurrentPair()) return;
+            var ownTarget = ownTextInput ? _insertIntoOwnTextInput : null;
+            await list.ShowBelowAsync(bar, target, rows, ownTarget).ConfigureAwait(true);
+            if (!IsCurrentExpand() || !ReferenceEquals(_list, list)) return;
             var elapsed = _clock.ElapsedMilliseconds - started;
             AppLog.Write($"Floating bar: compact list shown in {elapsed} ms (visible={list.IsVisible}, {list.ActualWidth:0}x{list.ActualHeight:0})");
+        }
+        catch (OperationCanceledException)
+        {
+            // Only this expand stops waiting. The gesture's warm-up still owns its subscription.
         }
         catch (Exception ex)
         {
             AppLog.Error("Show floating list", ex);
-            CloseList();
+            if (IsCurrentExpand()) CloseList();
+        }
+        finally
+        {
+            if (ReferenceEquals(_expandCancellation, expansion))
+            {
+                _expandCancellation = null;
+                expansion.Dispose();
+                if (ReferenceEquals(_bar, bar) && _list is null) bar.IsExpanded = false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// One actual repository call and one replaceable latest request. Canceling a subscription
+    /// never releases the running slot: only the repository task's real terminal state does.
+    /// </summary>
+    private sealed class PrefetchScheduler(IClipRepository repository) : IDisposable
+    {
+        private readonly object _gate = new();
+        private PrefetchWork? _running;
+        private PrefetchWork? _latest;
+        private bool _disposed;
+
+        public Task<IReadOnlyList<ClipItem>> SubscribeAsync(int limit, CancellationToken cancellationToken)
+        {
+            if (cancellationToken.IsCancellationRequested)
+                return Task.FromCanceled<IReadOnlyList<ClipItem>>(cancellationToken);
+            PrefetchWork work;
+            PrefetchWork? displaced = null;
+            var start = false;
+            lock (_gate)
+            {
+                if (_disposed)
+                    return Task.FromCanceled<IReadOnlyList<ClipItem>>(new CancellationToken(true));
+                // All/null is the only query shape here; limit is frozen before any await.
+                // Finished or retired work is never a cache hit for a new gesture.
+                if (_running is { Retired: false, Finished: false } running && running.Limit == limit)
+                    work = running;
+                else if (_latest is { Retired: false, Finished: false } latest && latest.Limit == limit)
+                    work = latest;
+                else
+                {
+                    work = new PrefetchWork(limit);
+                    if (_running is null)
+                    {
+                        _running = work;
+                        start = true;
+                    }
+                    else
+                    {
+                        displaced = _latest;
+                        if (displaced is not null) displaced.Retired = displaced.Finished = true;
+                        _latest = work;
+                    }
+                }
+                work.Subscribers++;
+            }
+
+            if (displaced is not null)
+            {
+                displaced.Result.TrySetCanceled();
+                displaced.Cancel();
+                displaced.DisposeCancellation();
+            }
+            var subscription = AwaitSharedAsync(work, cancellationToken);
+            if (start) _ = RunWorkAsync(work);
+            return subscription;
+        }
+
+        private async Task<IReadOnlyList<ClipItem>> AwaitSharedAsync(
+            PrefetchWork work, CancellationToken cancellationToken)
+        {
+            using var subscription = new PrefetchSubscription(this, work);
+            using var registration = cancellationToken.Register(subscription.Dispose);
+            return await work.Result.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        private void Release(PrefetchWork work)
+        {
+            var disposePending = false;
+            lock (_gate)
+            {
+                if (--work.Subscribers != 0 || work.Finished) return;
+                work.Retired = true;
+                if (ReferenceEquals(_latest, work))
+                {
+                    _latest = null;
+                    work.Finished = true;
+                    disposePending = true;
+                }
+                // _running deliberately remains reserved even if this was its last subscriber.
+            }
+            work.Result.TrySetCanceled();
+            work.Cancel();
+            if (disposePending) work.DisposeCancellation();
+        }
+
+        private async Task RunWorkAsync(PrefetchWork work)
+        {
+            try
+            {
+                var token = work.Cancellation.Token;
+                token.ThrowIfCancellationRequested();
+                var rows = await repository.QueryAsync(ClipFilter.All, search: null,
+                    limit: work.Limit, cancellationToken: token).ConfigureAwait(false);
+                work.Result.TrySetResult(rows);
+            }
+            catch (OperationCanceledException) { work.Result.TrySetCanceled(); }
+            catch (Exception ex) { work.Result.TrySetException(ex); }
+            finally
+            {
+                PrefetchWork? next = null;
+                lock (_gate)
+                {
+                    work.Finished = true;
+                    if (ReferenceEquals(_running, work))
+                    {
+                        _running = null;
+                        if (!_disposed && _latest is { Retired: false, Subscribers: > 0 } pending)
+                        {
+                            next = pending;
+                            _running = pending;
+                        }
+                        _latest = null;
+                    }
+                }
+                work.DisposeCancellation();
+                if (next is not null) _ = RunWorkAsync(next);
+            }
+        }
+
+        public void Dispose()
+        {
+            PrefetchWork? running;
+            PrefetchWork? pending;
+            lock (_gate)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                running = _running;
+                if (running is not null) running.Retired = true;
+                pending = _latest;
+                _latest = null;
+                if (pending is not null) pending.Retired = pending.Finished = true;
+            }
+            if (running is not null)
+            {
+                running.Result.TrySetCanceled();
+                running.Cancel(); // Keep its CTS and slot until RunWorkAsync actually finishes.
+            }
+            if (pending is not null)
+            {
+                pending.Result.TrySetCanceled();
+                pending.Cancel();
+                pending.DisposeCancellation();
+            }
+        }
+
+        private sealed class PrefetchWork(int limit)
+        {
+            private readonly object _cancellationGate = new();
+            private bool _cancellationDisposed;
+            public int Limit { get; } = limit;
+            public CancellationTokenSource Cancellation { get; } = new();
+            public TaskCompletionSource<IReadOnlyList<ClipItem>> Result { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public int Subscribers { get; set; }
+            public bool Retired { get; set; }
+            public bool Finished { get; set; }
+
+            public void Cancel()
+            {
+                lock (_cancellationGate)
+                {
+                    if (_cancellationDisposed) return;
+                    try { Cancellation.Cancel(); }
+                    catch (AggregateException ex) { AppLog.Error("Cancel floating prefetch", ex); }
+                }
+            }
+
+            public void DisposeCancellation()
+            {
+                lock (_cancellationGate)
+                {
+                    if (_cancellationDisposed) return;
+                    _cancellationDisposed = true;
+                    Cancellation.Dispose();
+                }
+            }
+        }
+
+        private sealed class PrefetchSubscription(PrefetchScheduler owner, PrefetchWork work) : IDisposable
+        {
+            private int _released;
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _released, 1) == 0) owner.Release(work);
+            }
         }
     }
 
@@ -798,11 +1169,15 @@ public sealed class FloatingBarCoordinator : IDisposable
             return;
         }
 
+        var bar = _bar;
+        var epoch = _pressEpoch;
+        bool IsCurrentPair() => !_disposed && epoch == _pressEpoch && ReferenceEquals(_bar, bar);
         _outsideClick = OutsideClickHook.StartForPopup(
-            () => !_disposed && (_bar is not null || _list is not null),
-            (x, y) => IsInside(_bar, x, y) || IsInside(_list, x, y),
+            IsCurrentPair,
+            (x, y) => IsCurrentPair() && (IsInside(bar, x, y) || IsInside(_list?.NativeWindow, x, y)),
             () =>
             {
+                if (!IsCurrentPair()) return;
                 AppLog.Write("Floating bar closed by outside click");
                 CloseBar();
             });
@@ -814,6 +1189,8 @@ public sealed class FloatingBarCoordinator : IDisposable
         {
             return false;
         }
+
+        if (HistoryHoverPreview.ContainsPoint(window, x, y)) return true;
 
         var hwnd = new System.Windows.Interop.WindowInteropHelper(window).Handle;
         if (hwnd == IntPtr.Zero || !NativeMethods.GetWindowRect(hwnd, out var rect))
@@ -850,11 +1227,11 @@ public sealed class FloatingBarCoordinator : IDisposable
         //
         // No dwell: the pointer is already on the button by the time this runs, and any delay
         // reads as lag. The 16 ms tick is the only latency left.
-        // Fallback for a pointer that does not move (raw input sends nothing then): the same check
-        // the PointerMoved handler does. OnClipboardRequested is a no-op once the list is open.
-        if (_bar is { IsExpanded: false } bar && bar.IsPointerOverButton)
+        // Fallback for a pointer that does not move (raw input sends nothing then): report the
+        // same button observation as PointerMoved, including exits while a list is expanded.
+        if (_bar is { } bar)
         {
-            OnClipboardRequested(bar);
+            OnButtonHoverObserved(bar, bar.IsPointerOverButton);
         }
 
         if (overBar || overList)
@@ -862,6 +1239,8 @@ public sealed class FloatingBarCoordinator : IDisposable
             return;
         }
 
+        // A held movement outside the radius closes immediately via its Raw Input event;
+        // this timeout still applies when the pointer simply stays away from the pair.
         if (_pointerLeftAtMs == 0)
         {
             _pointerLeftAtMs = _clock.ElapsedMilliseconds;
@@ -901,21 +1280,11 @@ public sealed class FloatingBarCoordinator : IDisposable
         }
 
         var name = NativeMethods.GetProcessName(hwnd);
-        if (!string.IsNullOrWhiteSpace(name))
-        {
-            var file = name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name : name + ".exe";
-            foreach (var excluded in _settings().ExcludedApps)
-            {
-                if (string.Equals(excluded, file, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(excluded, name, StringComparison.OrdinalIgnoreCase))
-                {
-                    return false;
-                }
-            }
-        }
-
-        return true;
+        return !IsExcludedProcess(name, _settings());
     }
+
+    internal static bool IsExcludedProcess(string? name, AppSettings settings)
+        => ClipboardSourcePolicy.IsExcluded(name, settings);
 
     private static bool IsForegroundFullScreen(IntPtr hwnd)
     {
@@ -951,67 +1320,85 @@ public sealed class FloatingBarCoordinator : IDisposable
     }
 
     private void CloseList(bool keepPrepared = false)
-    {
-        if (_list is { } list)
-        {
-            _list = null;
-            try
-            {
-                list.Close();
-            }
-            catch (Exception ex)
-            {
-                AppLog.Error("Close floating list", ex);
-            }
-        }
+        => CloseDetachedList(DetachList(keepPrepared), _bar);
 
-        // The prepared-but-never-shown window would otherwise leak with every bar.
-        if (!keepPrepared && _preparedList is { } prepared)
-        {
-            _preparedList = null;
-            try
-            {
-                prepared.Close();
-            }
-            catch (Exception ex)
-            {
-                AppLog.Error("Close prepared floating list", ex);
-            }
-        }
+    private (IFloatingCompactListPresentation? List, IFloatingCompactListPresentation? Prepared,
+        CancellationTokenSource? Expansion) DetachList(bool keepPrepared)
+    {
+        var detached = (_list, keepPrepared ? null : _preparedList, _expandCancellation);
+        _list = null;
+        if (!keepPrepared) _preparedList = null;
+        _expandCancellation = null;
+        if (detached.Item1 is not null || detached.Item2 is not null) _preparation = null;
+        return detached;
+    }
+
+    private static void CloseDetachedList((IFloatingCompactListPresentation? List,
+        IFloatingCompactListPresentation? Prepared, CancellationTokenSource? Expansion) detached,
+        FloatingActionBarWindow? bar)
+    {
+        if (bar is not null) bar.IsExpanded = false;
+        CancelAndDispose(detached.Expansion);
+        try { detached.List?.Close(); }
+        catch (Exception ex) { AppLog.Error("Close floating list", ex); }
+        try { detached.Prepared?.Close(); }
+        catch (Exception ex) { AppLog.Error("Close prepared floating list", ex); }
+    }
+
+    private CancellationToken WarmUpToken => (_warmUpCancellation ??=
+        CancellationTokenSource.CreateLinkedTokenSource(_gestureCancellation.Token)).Token;
+
+    private CancellationTokenSource? DetachWarmUp()
+    {
+        var cancellation = _warmUpCancellation;
+        _warmUpCancellation = null;
+        _prepareKicked = false;
+        _prefetch = null;
+        _preparation = null;
+        return cancellation;
+    }
+
+    private static void CancelAndDispose(CancellationTokenSource? cancellation)
+    {
+        if (cancellation is null) return;
+        try { cancellation.Cancel(); }
+        catch (AggregateException ex) { AppLog.Error("Cancel floating gesture work", ex); }
+        finally { cancellation.Dispose(); }
     }
 
     private void CloseBar(bool keepWarmUp = false)
     {
+        CancellationTokenSource? gesture = null;
+        CancellationTokenSource? warmUp = null;
         if (!keepWarmUp)
         {
             ++_pressEpoch;
+            _gestureOrigin = null;
+            gesture = _gestureCancellation;
+            _gestureCancellation = new CancellationTokenSource();
+            warmUp = DetachWarmUp();
             _gestureTimer.Stop();
-            _prepareKicked = false;
-            _prefetch = null;
         }
 
-        CloseList(keepPrepared: keepWarmUp);
+        // Detach this generation before Cancel, Window.Close or a hold lease calls back into us.
+        // A reentrant press/pair must not be closed by the remainder of the old teardown.
+        var bar = _bar;
+        var lists = DetachList(keepWarmUp);
+        var outsideClick = _outsideClick;
+        var panelHold = _panelHold;
+        _bar = null;
+        _outsideClick = null;
+        _panelHold = null;
         _autoHideTimer.Stop();
         _pointerLeftAtMs = 0;
 
-        if (_bar is { } bar)
-        {
-            _bar = null;
-            try
-            {
-                bar.Close();
-            }
-            catch (Exception ex)
-            {
-                AppLog.Error("Close floating bar", ex);
-            }
-        }
-
-        _outsideClick?.Dispose();
-        _outsideClick = null;
-
-        _panelHold?.Dispose();
-        _panelHold = null;
+        CancelAndDispose(gesture);
+        CancelAndDispose(warmUp);
+        CloseDetachedList(lists, bar);
+        try { bar?.Close(); }
+        catch (Exception ex) { AppLog.Error("Close floating bar", ex); }
+        outsideClick?.Dispose();
+        panelHold?.Dispose();
     }
 
     public void Dispose()
@@ -1022,6 +1409,7 @@ public sealed class FloatingBarCoordinator : IDisposable
         }
 
         _disposed = true;
+        _lifetimeCancellation.Cancel();
         _gestureTimer.Stop();
         _autoHideTimer.Stop();
 
@@ -1029,13 +1417,17 @@ public sealed class FloatingBarCoordinator : IDisposable
         {
             _rawInput.LeftButtonDown -= OnLeftButtonDown;
             _rawInput.LeftButtonUp -= OnLeftButtonUp;
-            _rawInput.DragMoved -= OnDragMoved;
+            _rawInput.HeldMovementObserved -= OnHeldMovementObserved;
             _rawInput.PointerMoved -= OnPointerMoved;
             _rawInput.Dispose();
             _rawInput = null;
         }
 
         CloseBar();
+        _prefetchScheduler.Dispose();
+        _gestureCancellation.Cancel();
+        _gestureCancellation.Dispose();
+        _lifetimeCancellation.Dispose();
 
         // The startup bar that no gesture ever claimed.
         if (_preparedBar is { } prepared)

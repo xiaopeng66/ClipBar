@@ -1,0 +1,224 @@
+<!--
+    Based on WPF-UI 4.3.0, commit 153baadeaf475875a81a4605881ca5c2dbe53972.
+    Copyright (C) Leszek Pomianowski and WPF UI Contributors, MIT License.
+    Based on Microsoft XAML for Win UI, Copyright (c) Microsoft Corporation.
+    Option-content and popup motion are disabled; the original Chevron and control behavior remain.
+    A static, separate shadow layer avoids delayed effects and keeps option text outside the Effect.
+-->
+<ResourceDictionary
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="clr-namespace:Wpf.Ui.Controls;assembly=Wpf.Ui"
+    xmlns:services="clr-namespace:ClipBar.App.Services">
+    <ResourceDictionary.MergedDictionaries>
+        <ResourceDictionary Source="/Wpf.Ui;component/Controls/ComboBox/ComboBox.xaml" />
+        <ResourceDictionary Source="/ClipBar;component/Themes/WindowChrome.xaml" />
+    </ResourceDictionary.MergedDictionaries>
+    <Style x:Key="SettingsComboBoxNoOptionMotion" TargetType="{x:Type ComboBox}"
+           BasedOn="{StaticResource DefaultComboBoxStyle}">
+        <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Auto" />
+        <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type ComboBox}">
+                    <Grid HorizontalAlignment="{TemplateBinding HorizontalAlignment}" VerticalAlignment="{TemplateBinding VerticalAlignment}">
+                        <Border
+                            x:Name="ContentBorder"
+                            Grid.Row="0"
+                            Width="{TemplateBinding Width}"
+                            Height="{TemplateBinding Height}"
+                            MinWidth="{TemplateBinding MinWidth}"
+                            MinHeight="{TemplateBinding MinHeight}"
+                            Padding="0"
+                            HorizontalAlignment="Stretch"
+                            VerticalAlignment="Stretch"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="{TemplateBinding Border.CornerRadius}">
+                            <Grid HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}">
+                                <!-- Chevron is over Presenter, ToggleButton is over Chevron,
+                                     and the editable TextBox leaves the Chevron hit target free. -->
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid Grid.Column="0" Margin="{TemplateBinding Padding}">
+                                        <ContentPresenter
+                                            Name="PART_ContentPresenter"
+                                            HorizontalAlignment="Stretch"
+                                            VerticalAlignment="Stretch"
+                                            Content="{TemplateBinding SelectionBoxItem}"
+                                            ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                            ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}"
+                                            IsHitTestVisible="False"
+                                            TextElement.Foreground="{TemplateBinding Foreground}" />
+                                    </Grid>
+                                    <Grid Grid.Column="1" Margin="{StaticResource ComboBoxChevronMargin}">
+                                        <controls:SymbolIcon
+                                            x:Name="ChevronIcon"
+                                            Margin="0"
+                                            VerticalAlignment="Center"
+                                            FontSize="{StaticResource ComboBoxChevronSize}"
+                                            Foreground="{DynamicResource ComboBoxDropDownGlyphForeground}"
+                                            RenderTransformOrigin="0.5, 0.5"
+                                            Symbol="ChevronDown24">
+                                            <controls:SymbolIcon.RenderTransform>
+                                                <RotateTransform Angle="0" />
+                                            </controls:SymbolIcon.RenderTransform>
+                                        </controls:SymbolIcon>
+                                    </Grid>
+                                    <Grid Grid.Column="0" Grid.ColumnSpan="2" Margin="0">
+                                        <ToggleButton
+                                            Name="ToggleButton"
+                                            HorizontalAlignment="Stretch"
+                                            VerticalAlignment="Stretch"
+                                            ClickMode="Press"
+                                            Focusable="False"
+                                            Foreground="{TemplateBinding Foreground}"
+                                            IsChecked="{Binding Path=IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                            Style="{StaticResource DefaultComboBoxToggleButtonStyle}" />
+                                    </Grid>
+                                    <Grid Grid.Column="0" Margin="{TemplateBinding Padding}">
+                                        <TextBox
+                                            x:Name="PART_EditableTextBox"
+                                            HorizontalAlignment="Stretch"
+                                            VerticalAlignment="Stretch"
+                                            FontSize="{TemplateBinding FontSize}"
+                                            Foreground="{TemplateBinding Foreground}"
+                                            IsReadOnly="{TemplateBinding IsReadOnly}"
+                                            Style="{StaticResource DefaultComboBoxTextBoxStyle}" />
+                                    </Grid>
+                                </Grid>
+                                <Popup
+                                    x:Name="Popup"
+                                    VerticalAlignment="Center"
+                                    AllowsTransparency="True"
+                                    Focusable="False"
+                                    IsOpen="{TemplateBinding IsDropDownOpen}"
+                                    Placement="Custom"
+                                    PlacementTarget="{Binding ElementName=ContentBorder}"
+                                    services:ComboBoxPopupPlacement.ContentElement="{Binding ElementName=DropDownBorder}"
+                                    PopupAnimation="None"
+                                    VerticalOffset="1">
+                                    <!-- Static space replaces the decorator's delayed Effect removal/restoration. -->
+                                    <Border x:Name="ShadowPadding" Padding="30,0,30,30">
+                                        <Grid>
+                                            <!-- Only this behind-content sibling is rendered through an Effect. -->
+                                            <Border
+                                                x:Name="DropDownShadow"
+                                                Background="{DynamicResource ComboBoxDropDownBackground}"
+                                                CornerRadius="{Binding CornerRadius, ElementName=DropDownBorder}"
+                                                IsHitTestVisible="False"
+                                                SnapsToDevicePixels="True">
+                                                <Border.Effect>
+                                                    <DropShadowEffect BlurRadius="20" Direction="270" Opacity="0.135"
+                                                                      ShadowDepth="10" Color="#202020" />
+                                                </Border.Effect>
+                                            </Border>
+                                            <Border
+                                                x:Name="DropDownBorder"
+                                                MinWidth="{TemplateBinding ActualWidth}"
+                                                Margin="0"
+                                                Padding="0,4,0,6"
+                                                Background="{DynamicResource ComboBoxDropDownBackground}"
+                                                BorderBrush="{DynamicResource ComboBoxDropDownBorderBrush}"
+                                                BorderThickness="1"
+                                                CornerRadius="{DynamicResource PopupCornerRadius}"
+                                                SnapsToDevicePixels="True">
+                                                <Border.RenderTransform>
+                                                    <TranslateTransform />
+                                                </Border.RenderTransform>
+                                                <Grid>
+                                                    <controls:DynamicScrollViewer
+                                                        Style="{StaticResource AppGutterScrollViewer}"
+                                                        MaxHeight="{TemplateBinding MaxDropDownHeight}"
+                                                        Margin="0"
+                                                        HorizontalScrollBarVisibility="{TemplateBinding ScrollViewer.HorizontalScrollBarVisibility}"
+                                                        SnapsToDevicePixels="True"
+                                                        TextElement.FontSize="{TemplateBinding FontSize}"
+                                                        TextElement.FontWeight="{TemplateBinding FontWeight}"
+                                                        TextElement.Foreground="{TemplateBinding Foreground}"
+                                                        VerticalScrollBarVisibility="{TemplateBinding ScrollViewer.VerticalScrollBarVisibility}">
+                                                        <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained" TextElement.FontSize="{TemplateBinding FontSize}" />
+                                                    </controls:DynamicScrollViewer>
+                                                </Grid>
+                                            </Border>
+                                        </Grid>
+                                    </Border>
+                                </Popup>
+                            </Grid>
+                        </Border>
+                        <Border
+                            x:Name="AccentBorder"
+                            HorizontalAlignment="Stretch"
+                            VerticalAlignment="Stretch"
+                            BorderBrush="{DynamicResource ComboBoxBorderBrushFocused}"
+                            BorderThickness="{StaticResource ComboBoxAccentBorderThemeThickness}"
+                            CornerRadius="{TemplateBinding Border.CornerRadius}"
+                            Visibility="Collapsed" />
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsDropDownOpen" Value="True">
+                            <Trigger.EnterActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="ChevronIcon"
+                                                         Storyboard.TargetProperty="(controls:SymbolIcon.RenderTransform).(RotateTransform.Angle)"
+                                                         From="0" To="180" Duration="00:00:00.167" />
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.EnterActions>
+                            <Trigger.ExitActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="ChevronIcon"
+                                                         Storyboard.TargetProperty="(controls:SymbolIcon.RenderTransform).(RotateTransform.Angle)"
+                                                         From="180" To="0" Duration="00:00:00.167" />
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.ExitActions>
+                        </Trigger>
+                        <Trigger Property="HasItems" Value="False">
+                            <Setter TargetName="DropDownBorder" Property="MinHeight" Value="{StaticResource ComboBoxPopupMinHeight}" />
+                        </Trigger>
+                        <Trigger SourceName="Popup" Property="Popup.AllowsTransparency" Value="False">
+                            <Setter TargetName="DropDownBorder" Property="CornerRadius" Value="0" />
+                        </Trigger>
+                        <Trigger Property="IsGrouping" Value="True">
+                            <Setter Property="ScrollViewer.CanContentScroll" Value="False" />
+                        </Trigger>
+                        <Trigger Property="IsEditable" Value="True">
+                            <Setter Property="IsTabStop" Value="False" />
+                            <Setter TargetName="PART_EditableTextBox" Property="Visibility" Value="Visible" />
+                            <Setter TargetName="PART_ContentPresenter" Property="Visibility" Value="Hidden" />
+                        </Trigger>
+                        <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                                <Condition Property="IsEnabled" Value="True" />
+                                <Condition Property="IsKeyboardFocusWithin" Value="True" />
+                                <Condition Property="IsEditable" Value="True" />
+                            </MultiTrigger.Conditions>
+                            <Setter TargetName="ContentBorder" Property="Background" Value="{DynamicResource ComboBoxBackgroundFocused}" />
+                            <Setter TargetName="AccentBorder" Property="Visibility" Value="Visible" />
+                        </MultiTrigger>
+                        <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                                <Condition Property="IsEnabled" Value="True" />
+                                <Condition Property="IsMouseOver" Value="True" />
+                                <Condition Property="IsKeyboardFocusWithin" Value="False" />
+                            </MultiTrigger.Conditions>
+                            <Setter TargetName="ContentBorder" Property="Background" Value="{DynamicResource ComboBoxBackgroundPointerOver}" />
+                        </MultiTrigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="ContentBorder" Property="Background" Value="{DynamicResource ComboBoxBackgroundDisabled}" />
+                            <Setter TargetName="ContentBorder" Property="BorderBrush" Value="{DynamicResource ComboBoxBorderBrushDisabled}" />
+                            <Setter Property="Foreground" Value="{DynamicResource ComboBoxForegroundDisabled}" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+</ResourceDictionary>

@@ -1,0 +1,807 @@
+<?xml version='1.0' encoding='utf-8'?>
+<root>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms</value>
+  </resheader>
+  <data name="Common.OK" xml:space="preserve">
+    <value>OK</value>
+  </data>
+  <data name="Common.Cancel" xml:space="preserve">
+    <value>Cancel</value>
+  </data>
+  <data name="Common.Save" xml:space="preserve">
+    <value>Save</value>
+  </data>
+  <data name="Common.Apply" xml:space="preserve">
+    <value>Apply</value>
+  </data>
+  <data name="Common.Close" xml:space="preserve">
+    <value>Close</value>
+  </data>
+  <data name="Common.ContinueEditing" xml:space="preserve">
+    <value>Keep editing</value>
+  </data>
+  <data name="Common.Settings" xml:space="preserve">
+    <value>Settings</value>
+  </data>
+  <data name="Common.Delete" xml:space="preserve">
+    <value>Delete</value>
+  </data>
+  <data name="Common.Truncated" xml:space="preserve">
+    <value>Truncated</value>
+  </data>
+  <data name="Settings.Title" xml:space="preserve">
+    <value>ClipBar Settings</value>
+  </data>
+  <data name="Settings.Category.General" xml:space="preserve">
+    <value>General</value>
+  </data>
+  <data name="Settings.Category.CapturePaste" xml:space="preserve">
+    <value>Capture &amp; paste</value>
+  </data>
+  <data name="Settings.Category.PanelFloating" xml:space="preserve">
+    <value>Panel &amp; floating bar</value>
+  </data>
+  <data name="Settings.Category.FavoritesData" xml:space="preserve">
+    <value>Collections &amp; data</value>
+  </data>
+  <data name="Settings.Hotkey" xml:space="preserve">
+    <value>Keyboard shortcut</value>
+  </data>
+  <data name="Settings.MaxItems" xml:space="preserve">
+    <value>Ordinary history retention limit</value>
+  </data>
+  <data name="Settings.UnlimitedHistory" xml:space="preserve">
+    <value>Keep history without a limit</value>
+  </data>
+  <data name="Settings.MaxItemsWithCount" xml:space="preserve">
+    <value>Ordinary history retention limit ({0:N0} saved in total)</value>
+  </data>
+  <data name="Settings.MaxItemsLoadingCount" xml:space="preserve">
+    <value>Ordinary history retention limit (loading history total…)</value>
+  </data>
+  <data name="Settings.MaxItemsUnknownCount" xml:space="preserve">
+    <value>Ordinary history retention limit (history total unknown)</value>
+  </data>
+  <data name="Settings.MaxItemsHint" xml:space="preserve">
+    <value>The limit applies to clips that are neither pinned nor collected. Enter 0 to keep no ordinary history. Pinned or collected clips are exempt from automatic cleanup.</value>
+  </data>
+  <data name="Settings.Theme" xml:space="preserve">
+    <value>Theme</value>
+  </data>
+  <data name="Settings.Theme.System" xml:space="preserve">
+    <value>Use system setting</value>
+  </data>
+  <data name="Settings.Theme.Light" xml:space="preserve">
+    <value>Light</value>
+  </data>
+  <data name="Settings.Theme.Dark" xml:space="preserve">
+    <value>Dark</value>
+  </data>
+  <data name="Settings.ImagePreview" xml:space="preserve">
+    <value>Image preview</value>
+  </data>
+  <data name="Settings.ImagePreview.Large" xml:space="preserve">
+    <value>Large (fit to width)</value>
+  </data>
+  <data name="Settings.ImagePreview.Medium" xml:space="preserve">
+    <value>Medium (160×120)</value>
+  </data>
+  <data name="Settings.ImagePreview.Small" xml:space="preserve">
+    <value>Small (side icon)</value>
+  </data>
+  <data name="Settings.Language" xml:space="preserve">
+    <value>Display language</value>
+  </data>
+  <data name="Settings.Language.Chinese" xml:space="preserve">
+    <value>简体中文</value>
+  </data>
+  <data name="Settings.Language.English" xml:space="preserve">
+    <value>English</value>
+  </data>
+  <data name="Settings.LanguageHint" xml:space="preserve">
+    <value>The saved language takes effect at the next launch. Current windows and menus do not switch immediately.</value>
+  </data>
+  <data name="Settings.LanguageRestartRequired" xml:space="preserve">
+    <value>Language preference saved. Restart ClipBar to use it; current windows and menus still use this launch's language.</value>
+  </data>
+  <data name="Settings.StartWithWindows" xml:space="preserve">
+    <value>Start with Windows</value>
+  </data>
+  <data name="Settings.AutoCheckUpdates" xml:space="preserve">
+    <value>Check for updates at startup</value>
+  </data>
+  <data name="Settings.PasteOnClick" xml:space="preserve">
+    <value>Automatically paste a selection from the main panel</value>
+  </data>
+  <data name="Settings.PasteOnClickHint" xml:space="preserve">
+    <value>When on, clicking a clip or pressing Enter in the main panel first writes it to the clipboard, then tries to activate the previous window and send Ctrl+V only while the safe target is still valid. When off, it only copies; paste into the target window yourself. This is separate from keeping the main panel open and does not affect direct paste from the compact list.</value>
+  </data>
+  <data name="Settings.CaptureImages" xml:space="preserve">
+    <value>Capture images</value>
+  </data>
+  <data name="Settings.CaptureFiles" xml:space="preserve">
+    <value>Capture file lists</value>
+  </data>
+  <data name="Settings.CaptureHtml" xml:space="preserve">
+    <value>Keep rich-text HTML formatting</value>
+  </data>
+  <data name="Settings.ExcludedApps" xml:space="preserve">
+    <value>Excluded applications</value>
+  </data>
+  <data name="Settings.ExcludedAppsHint" xml:space="preserve">
+    <value>Do not capture clipboard content from these applications. Enter one process name per line, such as password-manager.exe.</value>
+  </data>
+  <data name="Settings.BingSearch" xml:space="preserve">
+    <value>Show “Search with Bing” for text clips</value>
+  </data>
+  <data name="Settings.BingSearchHint" xml:space="preserve">
+    <value>When disabled, this action is hidden from text clips' context menus.</value>
+  </data>
+  <data name="Settings.DefaultPin" xml:space="preserve">
+    <value>Keep the main panel open by default</value>
+  </data>
+  <data name="Settings.DefaultPinHint" xml:space="preserve">
+    <value>When enabled, the main panel stays open after you paste or the panel loses focus. You can temporarily change this in the title bar. The next time you open the panel, it uses this default again.</value>
+  </data>
+  <data name="Settings.PanelPosition" xml:space="preserve">
+    <value>Panel position</value>
+  </data>
+  <data name="Settings.PanelPosition.Remember" xml:space="preserve">
+    <value>Remember last position</value>
+  </data>
+  <data name="Settings.PanelPosition.MonitorCenter" xml:space="preserve">
+    <value>Center on the pointer's monitor</value>
+  </data>
+  <data name="Settings.PanelPosition.CursorAnchor" xml:space="preserve">
+    <value>Near the pointer (smart placement)</value>
+  </data>
+  <data name="Settings.FloatingDescription" xml:space="preserve">
+    <value>Hold the left mouse button over a text field to show the floating button. Hover over it to open the list. You can also enable the option below to show it after dragging to select text.</value>
+  </data>
+  <data name="Settings.NativeFloating" xml:space="preserve">
+    <value>Enable the native floating clipboard bar</value>
+  </data>
+  <data name="Settings.InvokeOnDrag" xml:space="preserve">
+    <value>Also show the floating button after selecting text</value>
+  </data>
+  <data name="Settings.HoldDuration" xml:space="preserve">
+    <value>Hold duration (milliseconds)</value>
+  </data>
+  <data name="Settings.HoldDurationHint" xml:space="preserve">
+    <value>200–2000 milliseconds; default 600.</value>
+  </data>
+  <data name="Settings.ManageFavorites" xml:space="preserve">
+    <value>Manage collections</value>
+  </data>
+  <data name="Settings.FavoritesHint" xml:space="preserve">
+    <value>Create, rename or delete collections; their clips stay in history.</value>
+  </data>
+  <data name="Settings.Group.Capture" xml:space="preserve">
+    <value>What to capture</value>
+  </data>
+  <data name="Settings.Group.Floating" xml:space="preserve">
+    <value>Floating clipboard bar</value>
+  </data>
+  <data name="Settings.Group.Collections" xml:space="preserve">
+    <value>Collections</value>
+  </data>
+  <data name="Settings.Group.DataFolder" xml:space="preserve">
+    <value>Data folder</value>
+  </data>
+  <data name="Settings.Group.ClearHistory" xml:space="preserve">
+    <value>Clear history</value>
+  </data>
+  <data name="Settings.DataFolderHint" xml:space="preserve">
+    <value>View history, images, settings and upgrade backups.</value>
+  </data>
+  <data name="Settings.OpenData" xml:space="preserve">
+    <value>Open data folder</value>
+  </data>
+  <data name="Settings.ClearHistory" xml:space="preserve">
+    <value>Clear current history</value>
+  </data>
+  <data name="Settings.ImmediateActionsHint" xml:space="preserve">
+    <value>Actions here run immediately; Save, Apply and Cancel only affect settings edits.</value>
+  </data>
+  <data name="Settings.InvalidMaxItems" xml:space="preserve">
+    <value>Enter a nonnegative whole number supported by 64-bit SQLite integers.</value>
+  </data>
+  <data name="Settings.RetentionConfirmQuestion" xml:space="preserve">
+    <value>History contains {0:N0} items, including {1:N0} that can be cleaned up. The new limit will delete the oldest {2:N0}. Pinned and collected items will remain. Continue?</value>
+  </data>
+  <data name="Settings.RetentionZeroConfirmQuestion" xml:space="preserve">
+    <value>No ordinary history items need to be deleted right now. With a limit of 0, new ordinary clips will be removed immediately. Pinned or collected clips will still be kept. Do you still want to enable this limit?</value>
+  </data>
+  <data name="Settings.RetentionDeleteButton" xml:space="preserve">
+    <value>Delete excess history</value>
+  </data>
+  <data name="Settings.RetentionReturnButton" xml:space="preserve">
+    <value>Return to editing</value>
+  </data>
+  <data name="Settings.RetentionConfirmPolicyButton" xml:space="preserve">
+    <value>Apply this retention policy</value>
+  </data>
+  <data name="Settings.RetentionZeroFutureWarning" xml:space="preserve">
+    <value>With a limit of 0, future ordinary clips that are neither pinned nor collected will be removed as they are captured.</value>
+  </data>
+  <data name="Settings.RetentionCancelled" xml:space="preserve">
+    <value>The retention settings were not applied.</value>
+  </data>
+  <data name="Settings.RetentionNotCommitted" xml:space="preserve">
+    <value>The retention settings were not applied because {0}.</value>
+  </data>
+  <data name="Settings.RetentionRecoveryPending" xml:space="preserve">
+    <value>The retention operation result cannot be confirmed yet. Keep this settings draft unchanged and apply it again to finish recovery. Current details are {0}.</value>
+  </data>
+  <data name="Settings.RetentionDraftConflict" xml:space="preserve">
+    <value>A retention operation still needs recovery. Retry with its original settings draft first.</value>
+  </data>
+  <data name="Settings.RetentionPartialFailure" xml:space="preserve">
+    <value>The retention policy was committed, but another settings step did not finish. Keep this draft unchanged and apply it again to continue recovery. Current details are {0}.</value>
+  </data>
+  <data name="Settings.RetentionSettingsUnavailable" xml:space="preserve">
+    <value>The settings file is unavailable, so the retention policy cannot be safely applied.</value>
+  </data>
+  <data name="Settings.InvalidHoldDuration" xml:space="preserve">
+    <value>Hold duration must be an integer from 200 to 2000 milliseconds.</value>
+  </data>
+  <data name="Settings.CloseUnapplied" xml:space="preserve">
+    <value>There are unapplied edits in Settings. Closing will discard them. Close anyway?</value>
+  </data>
+  <data name="Settings.CloseUnpersisted" xml:space="preserve">
+    <value>Settings were applied but could not be saved and may be lost after restarting. Close anyway?</value>
+  </data>
+  <data name="Settings.CloseUnpersistedAndUnapplied" xml:space="preserve">
+    <value>Settings were applied but could not be saved, and the form also has unapplied edits. Closing will discard the edits; current settings may also be lost after restarting. Close anyway?</value>
+  </data>
+  <data name="Favorites.All" xml:space="preserve">
+    <value>All history</value>
+  </data>
+  <data name="Favorites.Manage" xml:space="preserve">
+    <value>Manage collections</value>
+  </data>
+  <data name="Favorites.New" xml:space="preserve">
+    <value>New collection</value>
+  </data>
+  <data name="Favorites.Rename" xml:space="preserve">
+    <value>Rename</value>
+  </data>
+  <data name="Favorites.Name" xml:space="preserve">
+    <value>Collection name</value>
+  </data>
+  <data name="Favorites.Delete" xml:space="preserve">
+    <value>Delete collection</value>
+  </data>
+  <data name="Favorites.DeleteHint" xml:space="preserve">
+    <value>Only the collection is deleted. Its clips stay in All history.</value>
+  </data>
+  <data name="Favorites.Choose" xml:space="preserve">
+    <value>Choose a collection</value>
+  </data>
+  <data name="Favorites.Add" xml:space="preserve">
+    <value>Add to collection…</value>
+  </data>
+  <data name="Favorites.Move" xml:space="preserve">
+    <value>Move to collection…</value>
+  </data>
+  <data name="Favorites.Remove" xml:space="preserve">
+    <value>Remove from collection</value>
+  </data>
+  <data name="Favorites.Badge" xml:space="preserve">
+    <value>Collection: {0}</value>
+  </data>
+  <data name="Favorites.Protected" xml:space="preserve">
+    <value>Pinned or collected clips are exempt from the automatic history limit.</value>
+  </data>
+  <data name="Favorites.Total" xml:space="preserve">
+    <value>{0} total</value>
+  </data>
+  <data name="Favorites.Matches" xml:space="preserve">
+    <value>{0} on this page</value>
+  </data>
+  <data name="Favorites.FilterTooltip" xml:space="preserve">
+    <value>{0} · {1} total · {2} on this page</value>
+  </data>
+  <data name="Favorites.Empty" xml:space="preserve">
+    <value>No collections yet</value>
+  </data>
+  <data name="Favorites.Failed" xml:space="preserve">
+    <value>The operation failed. Please try again; your name input has been kept.</value>
+  </data>
+  <data name="Favorites.Expired" xml:space="preserve">
+    <value>This clip or collection no longer exists. Refresh and try again.</value>
+  </data>
+  <data name="Favorites.UndoDeleted" xml:space="preserve">
+    <value>Deleted “{0}”</value>
+  </data>
+  <data name="Source.All" xml:space="preserve">
+    <value>All sources</value>
+  </data>
+  <data name="Source.Unknown" xml:space="preserve">
+    <value>Unknown source</value>
+  </data>
+  <data name="Main.History" xml:space="preserve">
+    <value>Clipboard history</value>
+  </data>
+  <data name="Main.Search" xml:space="preserve">
+    <value>Search clipboard</value>
+  </data>
+  <data name="Main.ItemPin" xml:space="preserve">
+    <value>Pin clip</value>
+  </data>
+  <data name="Main.ItemUnpin" xml:space="preserve">
+    <value>Unpin clip</value>
+  </data>
+  <data name="Main.Empty" xml:space="preserve">
+    <value>Copied content appears here</value>
+  </data>
+  <data name="Main.EmptyHistory" xml:space="preserve">
+    <value>Copied content appears here</value>
+  </data>
+  <data name="Main.NoMatches" xml:space="preserve">
+    <value>No matching clips. Adjust the search or filters.</value>
+  </data>
+  <data name="Main.OpenHint" xml:space="preserve">
+    <value>Press {0} to open</value>
+  </data>
+  <data name="Main.MoreActions" xml:space="preserve">
+    <value>Right-click a clip for more actions</value>
+  </data>
+  <data name="Main.Undo" xml:space="preserve">
+    <value>Undo</value>
+  </data>
+  <data name="Main.UndoDelete" xml:space="preserve">
+    <value>Undo deletion</value>
+  </data>
+  <data name="Main.SourceFilter" xml:space="preserve">
+    <value>Filter by source</value>
+  </data>
+  <data name="Main.SourceTooltip" xml:space="preserve">
+    <value>Source: {0}</value>
+  </data>
+  <data name="Main.CollectionFilter" xml:space="preserve">
+    <value>Filter by collection</value>
+  </data>
+  <data name="Main.CollectionAction" xml:space="preserve">
+    <value>Collection actions</value>
+  </data>
+  <data name="Compact.Empty" xml:space="preserve">
+    <value>No clipboard history yet</value>
+  </data>
+  <data name="Compact.CopyHint" xml:space="preserve">
+    <value>Copy something to get started</value>
+  </data>
+  <data name="Compact.KeyboardHint" xml:space="preserve">
+    <value>{0} clips · ↑/↓ select · Enter paste · Esc close</value>
+  </data>
+  <data name="Compact.ClickHint" xml:space="preserve">
+    <value>{0} clips · Click to paste · Click outside to close</value>
+  </data>
+  <data name="Clip.ImageDimensions" xml:space="preserve">
+    <value>Image {0} × {1} px</value>
+  </data>
+  <data name="Clip.Empty" xml:space="preserve">
+    <value>(empty)</value>
+  </data>
+  <data name="Paste.CancelledReason" xml:space="preserve">
+    <value>The clipboard or target window changed before pasting. Automatic paste was cancelled.</value>
+  </data>
+  <data name="Paste.Cancelled" xml:space="preserve">
+    <value>Paste cancelled</value>
+  </data>
+  <data name="Floating.AccessibleName" xml:space="preserve">
+    <value>ClipBar floating button</value>
+  </data>
+  <data name="Tray.Tooltip" xml:space="preserve">
+    <value>ClipBar · Clipboard history</value>
+  </data>
+  <data name="Tray.PausedTooltip" xml:space="preserve">
+    <value>ClipBar · Clipboard history (paused)</value>
+  </data>
+  <data name="Tray.Open" xml:space="preserve">
+    <value>Open clipboard</value>
+  </data>
+  <data name="Tray.Resume" xml:space="preserve">
+    <value>Resume capture</value>
+  </data>
+  <data name="Tray.Pause" xml:space="preserve">
+    <value>Pause capture</value>
+  </data>
+  <data name="Tray.Updates" xml:space="preserve">
+    <value>Check for updates</value>
+  </data>
+  <data name="Tray.Clear" xml:space="preserve">
+    <value>Clear current history</value>
+  </data>
+  <data name="Tray.Exit" xml:space="preserve">
+    <value>Exit</value>
+  </data>
+  <data name="Menu.PlainText" xml:space="preserve">
+    <value>Paste as plain text</value>
+  </data>
+  <data name="Menu.CopyPlainText" xml:space="preserve">
+    <value>Copy as plain text</value>
+  </data>
+  <data name="Menu.Bing" xml:space="preserve">
+    <value>Search with Bing</value>
+  </data>
+  <data name="Menu.SaveImage" xml:space="preserve">
+    <value>Save image as…</value>
+  </data>
+  <data name="Hotkey.Occupied" xml:space="preserve">
+    <value>This shortcut is already used by another application.</value>
+  </data>
+  <data name="Hotkey.RegisterFailed" xml:space="preserve">
+    <value>Could not register the shortcut (error {0}).</value>
+  </data>
+  <data name="Hotkey.Empty" xml:space="preserve">
+    <value>The shortcut cannot be empty.</value>
+  </data>
+  <data name="Hotkey.ModifierRequired" xml:space="preserve">
+    <value>Use at least one modifier and one key, for example Win+Shift+V.</value>
+  </data>
+  <data name="Hotkey.UnknownModifier" xml:space="preserve">
+    <value>Unknown modifier: {0}</value>
+  </data>
+  <data name="Hotkey.UnknownKey" xml:space="preserve">
+    <value>Unknown key: {0}</value>
+  </data>
+  <data name="Hotkey.UnsupportedKey" xml:space="preserve">
+    <value>Unsupported key: {0}</value>
+  </data>
+  <data name="Settings.StartupPartial" xml:space="preserve">
+    <value>Could not update Windows startup. Some settings may be active for this session but were not saved and may revert after restarting.</value>
+  </data>
+  <data name="Settings.ApplyPartial" xml:space="preserve">
+    <value>Some settings may be active for this session, but an error prevented saving: {0} (They may revert after restarting.)</value>
+  </data>
+  <data name="Settings.SaveFailed" xml:space="preserve">
+    <value>Settings were applied but could not be saved. They will be lost after restarting.</value>
+  </data>
+  <data name="Startup.FailedMessage" xml:space="preserve">
+    <value>ClipBar could not start:
+{0}</value>
+  </data>
+  <data name="Startup.Failed" xml:space="preserve">
+    <value>Startup failed</value>
+  </data>
+  <data name="Startup.SettingsLoadFailed" xml:space="preserve">
+    <value>Could not load settings</value>
+  </data>
+  <data name="Startup.SettingsUnreadable" xml:space="preserve">
+    <value>Could not read the settings file. Defaults will be used. {0}</value>
+  </data>
+  <data name="Startup.SettingsCorrupt" xml:space="preserve">
+    <value>The settings file is invalid. Defaults will be used. Backup: {0}. {1}</value>
+  </data>
+  <data name="Startup.PinMigration" xml:space="preserve">
+    <value>“Keep the main panel open” setting updated</value>
+  </data>
+  <data name="Startup.PinMigrationMessage" xml:space="preserve">
+    <value>“Keep open after pasting” is now “Keep the main panel open by default”. The panel stays open when you switch apps and no longer takes focus after pasting. You can change this in Settings. Your settings file stays unchanged until you save.</value>
+  </data>
+  <data name="Startup.DataUnavailable" xml:space="preserve">
+    <value>Data directory unavailable</value>
+  </data>
+  <data name="Startup.SettingsSaveFailed" xml:space="preserve">
+    <value>Could not save settings</value>
+  </data>
+  <data name="Startup.SettingsWriteFailed" xml:space="preserve">
+    <value>Could not write the settings file: {0}</value>
+  </data>
+  <data name="Data.InvalidPath" xml:space="preserve">
+    <value>The data directory path is invalid ({0}): {1}. Using the default directory.</value>
+  </data>
+  <data name="Data.Unavailable" xml:space="preserve">
+    <value>The data directory is unavailable ({0}): {1}. Using the default directory.</value>
+  </data>
+  <data name="Data.OpenFolderFailedMessage" xml:space="preserve">
+    <value>Could not open the data folder. Check that it is accessible and try again.</value>
+  </data>
+  <data name="Common.Unknown" xml:space="preserve">
+    <value>Unknown</value>
+  </data>
+  <data name="Common.UnknownError" xml:space="preserve">
+    <value>Unknown error</value>
+  </data>
+  <data name="Update.UpToDate" xml:space="preserve">
+    <value>You are using the latest version, {0}.</value>
+  </data>
+  <data name="Update.CheckFailed" xml:space="preserve">
+    <value>Could not check for updates: {0}
+Try again later, or download manually from GitHub Releases.</value>
+  </data>
+  <data name="Update.AvailableMessage" xml:space="preserve">
+    <value>Version {0} is available (current: {1}).</value>
+  </data>
+  <data name="Update.OpenQuestion" xml:space="preserve">
+    <value>
+Open the update link?</value>
+  </data>
+  <data name="Update.OpenDownload" xml:space="preserve">
+    <value>Open update link</value>
+  </data>
+  <data name="Update.Later" xml:space="preserve">
+    <value>Later</value>
+  </data>
+  <data name="Update.Available" xml:space="preserve">
+    <value>Update available</value>
+  </data>
+  <data name="Update.View" xml:space="preserve">
+    <value>Open update link</value>
+  </data>
+  <data name="Update.NoDownload" xml:space="preserve">
+    <value>No download address is available. Download manually from GitHub Releases.</value>
+  </data>
+  <data name="Update.OpenFailed" xml:space="preserve">
+    <value>Could not open the update link: {0}</value>
+  </data>
+  <data name="Hotkey.Fallback" xml:space="preserve">
+    <value>Switched to {0}</value>
+  </data>
+  <data name="Hotkey.OccupiedHeading" xml:space="preserve">
+    <value>Shortcut already in use</value>
+  </data>
+  <data name="Hotkey.FailedHeading" xml:space="preserve">
+    <value>Could not register shortcut</value>
+  </data>
+  <data name="Hotkey.TrayHint" xml:space="preserve">
+    <value> You can open the panel from the tray menu.</value>
+  </data>
+  <data name="Capture.Paused" xml:space="preserve">
+    <value>Capture paused</value>
+  </data>
+  <data name="Capture.Resumed" xml:space="preserve">
+    <value>Capture resumed</value>
+  </data>
+  <data name="Capture.PausedMessage" xml:space="preserve">
+    <value>Content copied while paused will not be recorded.</value>
+  </data>
+  <data name="Capture.ResumedMessage" xml:space="preserve">
+    <value>Newly copied content will be recorded.</value>
+  </data>
+  <data name="Data.ClearQuestion" xml:space="preserve">
+    <value>Clear the current active history, including pinned and collected clips? Empty collections will be kept. This does not delete upgrade backups in the current data directory's backups folder, which may contain sensitive history, and is not secure erasure.</value>
+  </data>
+  <data name="Data.ClearSummaryHint" xml:space="preserve">
+    <value>Clears only current active history, including pinned and collected clips. Empty collections and any existing upgrade backups in the data folder's backups directory remain. This is not secure erasure.</value>
+  </data>
+  <data name="Data.BackupDetails" xml:space="preserve">
+    <value>Automatic pre-upgrade database backups</value>
+  </data>
+  <data name="Data.BackupRetentionHint" xml:space="preserve">
+    <value>Only when an older database needs a schema upgrade does ClipBar automatically save a pre-upgrade database copy in the current data directory's backups folder. New databases and databases already using the current schema do not create one. This explains the feature; it does not mean a backup already exists or provide manual or scheduled backups. Any upgrade backups may contain sensitive history and have no automatic count or age cleanup. They exclude image files and settings and are not a complete backup. Clearing history does not delete these backups or guarantee secure erasure.</value>
+  </data>
+  <data name="Data.Clear" xml:space="preserve">
+    <value>Clear</value>
+  </data>
+  <data name="Data.ClearFailed" xml:space="preserve">
+    <value>Could not clear history</value>
+  </data>
+  <data name="Data.ClearFailedMessage" xml:space="preserve">
+    <value>Could not clear clipboard history. Check the data directory and try again.</value>
+  </data>
+  <data name="Update.MetadataTooLarge" xml:space="preserve">
+    <value>Update metadata is too large.</value>
+  </data>
+  <data name="Update.CurrentVersionInvalid" xml:space="preserve">
+    <value>The current version number is invalid.</value>
+  </data>
+  <data name="Update.ServerUnavailable" xml:space="preserve">
+    <value>The update server is unavailable. Please try again later.</value>
+  </data>
+  <data name="Update.ServerStatus" xml:space="preserve">
+    <value>The update server returned {0}.</value>
+  </data>
+  <data name="Update.Incomplete" xml:space="preserve">
+    <value>Release information is incomplete.</value>
+  </data>
+  <data name="Update.LatestVersionInvalid" xml:space="preserve">
+    <value>The latest version number is invalid.</value>
+  </data>
+  <data name="Update.NoSafeDownload" xml:space="preserve">
+    <value>The latest version has no usable download address.</value>
+  </data>
+  <data name="Update.Timeout" xml:space="preserve">
+    <value>The update check timed out.</value>
+  </data>
+  <data name="Update.NetworkError" xml:space="preserve">
+    <value>Network unavailable: {0}</value>
+  </data>
+  <data name="Update.InvalidJson" xml:space="preserve">
+    <value>The update information format is invalid.</value>
+  </data>
+  <data name="Main.KeepOpen" xml:space="preserve">
+    <value>Keep panel open</value>
+  </data>
+  <data name="History.Filter.Selected" xml:space="preserve">
+    <value>Selected</value>
+  </data>
+  <data name="History.Filter.All" xml:space="preserve">
+    <value>All</value>
+  </data>
+  <data name="History.Filter.Text" xml:space="preserve">
+    <value>Text</value>
+  </data>
+  <data name="History.Filter.Image" xml:space="preserve">
+    <value>Images</value>
+  </data>
+  <data name="History.Filter.Files" xml:space="preserve">
+    <value>Files</value>
+  </data>
+  <data name="History.Count" xml:space="preserve">
+    <value>{0} items</value>
+  </data>
+  <data name="History.PageCount" xml:space="preserve">
+    <value>Page {0} · {1}</value>
+  </data>
+  <data name="History.FirstPage" xml:space="preserve">
+    <value>First page</value>
+  </data>
+  <data name="History.LastPage" xml:space="preserve">
+    <value>Last page</value>
+  </data>
+  <data name="History.PreviousPage" xml:space="preserve">
+    <value>Previous page</value>
+  </data>
+  <data name="History.NextPage" xml:space="preserve">
+    <value>Next page</value>
+  </data>
+  <data name="Preview.Loading" xml:space="preserve">
+    <value>Loading the complete preview…</value>
+  </data>
+  <data name="Preview.ImageUnavailable" xml:space="preserve">
+    <value>The image could not be loaded. Close the preview and try again.</value>
+  </data>
+  <data name="Preview.ContentUnavailable" xml:space="preserve">
+    <value>The complete preview is unavailable. Close it and try again.</value>
+  </data>
+  <data name="History.Image" xml:space="preserve">
+    <value>Image</value>
+  </data>
+  <data name="History.ImageDimensions" xml:space="preserve">
+    <value>Image {0} × {1} px</value>
+  </data>
+  <data name="History.Files" xml:space="preserve">
+    <value>Files</value>
+  </data>
+  <data name="History.FilesMany" xml:space="preserve">
+    <value>{1} files including {0}</value>
+  </data>
+  <data name="History.EmptyText" xml:space="preserve">
+    <value>Empty text</value>
+  </data>
+  <data name="History.Now" xml:space="preserve">
+    <value>Just now</value>
+  </data>
+  <data name="History.MinutesAgo" xml:space="preserve">
+    <value>{0} min ago</value>
+  </data>
+  <data name="History.Group.Pinned" xml:space="preserve">
+    <value>Pinned</value>
+  </data>
+  <data name="History.Group.Today" xml:space="preserve">
+    <value>Today</value>
+  </data>
+  <data name="History.Group.Yesterday" xml:space="preserve">
+    <value>Yesterday</value>
+  </data>
+  <data name="History.Group.Older" xml:space="preserve">
+    <value>Older</value>
+  </data>
+  <data name="History.AccessibleTruncated" xml:space="preserve">
+    <value>{0}, truncated during capture</value>
+  </data>
+  <data name="History.Truncation.Text" xml:space="preserve">
+    <value>This clip was once truncated during capture because its text exceeded the save limit. Pasting uses only the saved text, not the omitted part.</value>
+  </data>
+  <data name="History.Truncation.Html" xml:space="preserve">
+    <value>This clip's HTML was once truncated during capture because it exceeded the save limit. Formatted paste uses only the saved rich text; this does not mean its plain text was also truncated.</value>
+  </data>
+  <data name="History.Truncation.Both" xml:space="preserve">
+    <value>This clip's text and HTML were once truncated during capture because they exceeded the save limits. Pasting uses only the saved content, not the omitted parts.</value>
+  </data>
+  <data name="Panel.CopyFailedTitle" xml:space="preserve">
+    <value>Copy failed</value>
+  </data>
+  <data name="Panel.CopyFailedMessage" xml:space="preserve">
+    <value>Could not write to the clipboard. Another app may be using it, or the source file may have been removed. Try again or copy the content again.</value>
+  </data>
+  <data name="Panel.PasteCancelledTitle" xml:space="preserve">
+    <value>Paste cancelled</value>
+  </data>
+  <data name="Panel.PasteCancelledMessage" xml:space="preserve">
+    <value>The clipboard, target window, or panel session changed before pasting. Automatic paste was cancelled.</value>
+  </data>
+  <data name="Panel.CopiedTitle" xml:space="preserve">
+    <value>Copied</value>
+  </data>
+  <data name="Panel.CopiedOnlyMessage" xml:space="preserve">
+    <value>Content was copied, but no safe automatic paste target is available. Switch to the intended window and press Ctrl+V.</value>
+  </data>
+  <data name="Panel.CopiedOnly.Focus" xml:space="preserve">
+    <value>The original focused, writable field could not be verified. Focus the intended field and press Ctrl+V.</value>
+  </data>
+  <data name="Panel.CopiedOnly.FocusProbe" xml:space="preserve">
+    <value>The editor’s focus information did not respond in time or was unavailable. Focus the intended field and press Ctrl+V.</value>
+  </data>
+  <data name="Panel.CopiedOnly.Window" xml:space="preserve">
+    <value>The original window changed or could not be brought to the foreground. Switch to the intended field and press Ctrl+V.</value>
+  </data>
+  <data name="Panel.CopiedOnly.Permission" xml:space="preserve">
+    <value>Windows blocked automatic input to the target or its permission could not be verified. Switch to the intended field and press Ctrl+V.</value>
+  </data>
+  <data name="Panel.CopiedOnly.Keys" xml:space="preserve">
+    <value>A mouse button or modifier key was still held. Release it, then press Ctrl+V in the intended field.</value>
+  </data>
+  <data name="Panel.CopiedOnly.Input" xml:space="preserve">
+    <value>Windows did not accept the full paste shortcut. Check the intended field before pasting manually.</value>
+  </data>
+  <data name="Panel.PasteFailedTitle" xml:space="preserve">
+    <value>Paste failed</value>
+  </data>
+  <data name="Panel.PasteErrorFormat" xml:space="preserve">
+    <value>An error occurred while pasting: {0}</value>
+  </data>
+  <data name="Panel.RefreshFailedTitle" xml:space="preserve">
+    <value>Could not load history</value>
+  </data>
+  <data name="Panel.RefreshFailedMessage" xml:space="preserve">
+    <value>Could not load clipboard history. The list may be out of date. Restart ClipBar if the problem continues.</value>
+  </data>
+  <data name="Panel.MutationFailedTitle" xml:space="preserve">
+    <value>Operation failed</value>
+  </data>
+  <data name="Panel.MutationFailedMessage" xml:space="preserve">
+    <value>The history operation failed. The previous undo record was kept. Check that the data folder is available and try again.</value>
+  </data>
+  <data name="ImageSave.Missing" xml:space="preserve">
+    <value>The original image file is no longer available and cannot be saved.</value>
+  </data>
+  <data name="ImageSave.Failed" xml:space="preserve">
+    <value>Save failed</value>
+  </data>
+  <data name="ImageSave.NameDimensions" xml:space="preserve">
+    <value>Image {0}×{1}.png</value>
+  </data>
+  <data name="ImageSave.Name" xml:space="preserve">
+    <value>Image.png</value>
+  </data>
+  <data name="ImageSave.Title" xml:space="preserve">
+    <value>Save image as</value>
+  </data>
+  <data name="ImageSave.Filter" xml:space="preserve">
+    <value>PNG image (*.png)|*.png</value>
+  </data>
+  <data name="ImageSave.SavedMessage" xml:space="preserve">
+    <value>Image saved: {0}</value>
+  </data>
+  <data name="ImageSave.Saved" xml:space="preserve">
+    <value>Saved</value>
+  </data>
+  <data name="ImageSave.FailedMessage" xml:space="preserve">
+    <value>Could not save the image. The destination may not be writable, or a file with the same name may be in use.</value>
+  </data>
+  <data name="Favorites.RefreshFailed" xml:space="preserve">
+    <value>The operation completed, but the list could not be refreshed. Reopen it to check the result.</value>
+  </data>
+  <data name="Diagnostics.FilterTiming.Recording" xml:space="preserve">
+    <value>Recording timings (up to 15 s)</value>
+  </data>
+  <data name="Diagnostics.FilterTiming.Saved" xml:space="preserve">
+    <value>Content-free filter timings saved: {0}</value>
+  </data>
+  <data name="Diagnostics.FilterTiming.Failed" xml:space="preserve">
+    <value>Filter timings could not be saved. Normal features are unaffected.</value>
+  </data>
+</root>

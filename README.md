@@ -5,164 +5,121 @@
 <h1 align="center">ClipBar</h1>
 
 <p align="center">
-  复制过的内容，随时找回来。<br>
-  Windows 本地剪贴板历史：搜索、固定、一键贴回，内容只留在你自己的电脑上。
+  ClipBar 帮助 Windows 用户在本机找回、整理并粘贴复制过的文本、图片和文件。
 </p>
 
 <p align="center">
   <a href="https://clipbar.us.ci"><b>官网</b></a>
   &nbsp;·&nbsp; <a href="https://github.com/xiaopeng66/ClipBar/releases/latest">下载</a>
-  &nbsp;·&nbsp; <a href="#功能">功能</a>
-  &nbsp;·&nbsp; <a href="#界面预览">界面预览</a>
   &nbsp;·&nbsp; <a href="#安装">安装</a>
   &nbsp;·&nbsp; <a href="#常见用法">用法</a>
+  &nbsp;·&nbsp; <a href="#界面预览">界面预览</a>
   &nbsp;·&nbsp; <a href="#从源码构建">构建</a>
+  &nbsp;·&nbsp; <a href="#已知限制">已知限制</a>
 </p>
 
 <p align="center">
-  <img src="site/assets/screens/history-light-420.webp" width="320" alt="ClipBar 主面板（浅色）">
+  <img src="site/assets/screens/history-light-420.webp" width="320" alt="ClipBar 主面板示例（浅色）">
   &nbsp;&nbsp;
-  <img src="site/assets/screens/history-dark-420.webp" width="320" alt="ClipBar 主面板（深色）">
+  <img src="site/assets/screens/history-dark-420.webp" width="320" alt="ClipBar 主面板示例（深色）">
 </p>
-
-## 功能
-
-### 记录与找回
-
-- **四类内容**：文本、富文本 HTML、图片、文件列表，复制后自动进入历史。
-- **内容去重**：按内容哈希判断，相同内容只留一条并置顶，不会越攒越乱。
-- **固定不淘汰**：常用地址、模板、常发回复可固定，不参与自动清理；非固定条数上限可调。
-- **时间分组**：列表按「已固定 / 今天 / 昨天 / 更早」分组，并标注来源应用与时间。
-- **搜索高亮**：输入内容、文件名或来源应用即可缩小范围，命中片段直接高亮。
-- **筛选**：类型筛选（全部 / 文本 / 图片 / 文件），来源应用筛选收在底部漏斗按钮里。
-
-### 粘贴与整理
-
-- **点一下贴回**：点击条目即复制并粘贴回原来的窗口；不需要时可改为只复制。
-- **右键菜单**：粘贴为纯文本、图片另存为、用 Bing 搜索（可关）。
-- **删除可撤销**：删除后底部出现 6 秒撤销提示，不弹窗打断操作。
-- **连续粘贴**：可开启「粘贴后保持面板打开」，连续贴多条不用反复唤出。
-- **托盘常驻**：托盘菜单可打开面板、暂停/恢复捕获、进入设置、清空历史、退出；单实例运行。
-
-### 浮动操作条（可选）
-
-- **长按唤出**：在任意文本框按住左键不动，指针旁出现浮动按钮。
-- **拖选唤出**：拖选文字后松开鼠标，同样唤出（可在设置里关掉）。
-- **悬停展开**：悬停按钮展开紧凑列表，点一行直接贴回刚才的窗口。
-- **自动收起**：`Esc`、点面板外部、或鼠标移开一会儿都会自动收起。
-
-### 外观与适配
-
-- **三档主题**：浅色、深色、跟随系统，切换即时生效（含高对比度资源配对）。
-- **图片预览三档**：大 / 中 / 小，切换后无需重启。
-- **面板位置**：记住上次位置、鼠标所在显示器居中、或跟随指针，尺寸同样记忆。
-- **高 DPI 清晰**：非整数缩放（125% / 150%）下文字与边框不发虚。
-
-## 界面预览
-
-<table>
-  <tr>
-    <td align="center"><img src="site/assets/screens/search-light-detail.webp" width="390" alt="搜索命中高亮（浅色）"></td>
-    <td align="center"><img src="site/assets/screens/search-dark-detail.webp" width="390" alt="搜索命中高亮（深色）"></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>搜索：命中片段高亮，来源与时间一目了然</sub></td>
-    <td align="center"><sub>同一界面在深色主题下</sub></td>
-  </tr>
-  <tr>
-    <td align="center"><img src="site/assets/screens/pinned-light-detail.webp" width="390" alt="固定项（浅色）"></td>
-    <td align="center"><img src="site/assets/screens/pinned-dark-detail.webp" width="390" alt="固定项（深色）"></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>固定项单独成组，不会被新历史挤走</sub></td>
-    <td align="center"><sub>固定按钮与删除按钮固定在每一行右侧</sub></td>
-  </tr>
-  <tr>
-    <td align="center"><img src="site/assets/screens/compact-light.webp" width="390" alt="浮动条展开的紧凑列表（浅色）"></td>
-    <td align="center"><img src="site/assets/screens/compact-dark.webp" width="390" alt="浮动条展开的紧凑列表（深色）"></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>浮动条悬停展开的紧凑列表，点一行直接贴回</sub></td>
-    <td align="center"><sub>窄窗口下自动省略过长文本</sub></td>
-  </tr>
-</table>
 
 ## 安装
 
-从 [Releases](https://github.com/xiaopeng66/ClipBar/releases/latest) 下载，按使用习惯选一种：
+在 Windows x64 上从 [Releases](https://github.com/xiaopeng66/ClipBar/releases/latest) 选择一种程序下载。
 
 | 文件 | 说明 |
 | --- | --- |
-| `ClipBar-Setup-1.1.1.exe` | **推荐**。安装版：创建开始菜单快捷方式、写入卸载项，按用户安装、不需要管理员；卸载时保留历史与设置 |
-| `ClipBar-win-x64.exe` | 便携版：单个自包含 EXE，双击即用，无需预装任何东西，也不留安装记录 |
-| `ClipBar-lite-win-x64.exe` | 轻量版，体积小得多，需要 [.NET 10 桌面运行时](https://dotnet.microsoft.com/download/dotnet/10.0) |
-| `SHA256SUMS.txt` | 上面全部文件的 SHA-256 校验值 |
+| `ClipBar-Setup-*.exe` | **推荐**。按用户安装，创建开始菜单快捷方式和卸载入口，无需管理员权限。卸载时保留历史与设置。 |
+| `ClipBar-win-x64.exe` | 自包含便携版，双击即可使用，无需预装 .NET。 |
+| `ClipBar-lite-win-x64.exe` | 轻量版，需安装与项目目标框架匹配的 [.NET 桌面运行时](https://dotnet.microsoft.com/download/dotnet)（x64）。 |
+| `SHA256SUMS.txt` | 以上三个文件的 SHA-256 校验值。 |
 
-系统要求：Windows 10 / 11（x64）。
+### 从源码构建
 
-首次运行会在 `%LOCALAPPDATA%\ClipBar\` 建立数据目录：
-
-```text
-history.db     剪贴板历史（SQLite）
-images\        图片内容
-settings.json  设置
-app.log        运行日志（超过 1 MB 轮转）
-```
-
-## 常见用法
-
-1. 按 `Win+Alt+V` 唤出面板（默认热键，可在设置中改成自己顺手的组合）。
-2. 复制任意文本、图片或文件，内容会自动进入历史。
-3. 点击条目即贴回上一个窗口。
-
-| 快捷键 | 作用 |
-| --- | --- |
-| `↑` `↓` | 在列表中移动选择 |
-| `Enter` | 粘贴选中条目 |
-| `Delete` | 删除选中条目 |
-| `Ctrl+P` | 固定 / 取消固定 |
-| `Ctrl+F` | 聚焦搜索框 |
-| `Esc` | 关闭面板或浮动列表 |
-
-设置里还可以调整：热键、历史条数、主题、图片预览档位、面板位置、点击是否自动粘贴、粘贴后是否保持面板、开机自启、是否记录图片/文件/HTML，以及**按进程名排除某些应用**（默认已排除常见密码管理器）。
-
-## 从源码构建
-
-需要 Windows、PowerShell 和 .NET 10 SDK。输出目录必须尚不存在，且与源码目录分离：
+在 Windows 上准备 PowerShell 和与 [应用项目](src/ClipBar.App/ClipBar.App.csproj) 目标框架匹配的 .NET SDK。进入仓库后执行以下命令，输出目录必须尚不存在，且与源码目录分离。
 
 ```powershell
-cd ClipBar
 $workspace = Split-Path $PWD -Parent
 .\build.cmd (Join-Path $workspace 'clipbar-build') $workspace
 ```
 
-自包含版输出到 `clipbar-build\standard\ClipBar.exe`，轻量版输出到 `clipbar-build\lite\ClipBar.exe`，可直接上传的附件与校验文件在 `clipbar-build\release-assets\`。脚本只接受解析后的绝对路径（不接受 `..`），也不会覆盖运行中的程序或任何数据目录；也可以直接调用 `scripts/package.ps1`，用可选的 `PackageSource` 指定本地 NuGet 源做离线构建。
+自包含版和轻量版分别输出到 `clipbar-build\standard\ClipBar.exe` 和 `clipbar-build\lite\ClipBar.exe`。分发文件和校验清单位于 `clipbar-build\release-assets\`。需要离线构建时，可直接调用 `scripts/package.ps1`，用 `PackageSource` 指定本地 NuGet 源。路径须为绝对路径，不含 `..`。
 
-需要安装包时，先装 [Inno Setup 6](https://jrsoftware.org/isdl.php)，再用上一步产出的标准版生成（输出目录同样必须尚不存在）：
+如需安装包，安装 [Inno Setup](https://jrsoftware.org/isdl.php)，在同一窗口用刚生成的自包含版执行以下命令。脚本会把安装包的校验值追加到 `release-assets\SHA256SUMS.txt`。
 
 ```powershell
-$workspace = Split-Path $PWD -Parent
 $src = Join-Path $workspace 'clipbar-build\release-assets\ClipBar-win-x64.exe'
-$dst = Join-Path $workspace 'clipbar-setup'
-.\scripts\build-installer.ps1 -SourceExe $src -OutputDirectory $dst -Version 1.1.1
+$dst = Join-Path $workspace 'clipbar-build\installer'
+.\scripts\build-installer.ps1 -SourceExe $src -OutputDirectory $dst
 ```
 
-安装包按用户安装到 `%LOCALAPPDATA%\Programs\ClipBar`，不需要管理员；卸载时保留 `%LOCALAPPDATA%\ClipBar` 的历史与设置。
+## 常见用法
+
+1. 启动 ClipBar，复制一段文字、图片或文件。
+2. 在需要粘贴的位置按 `Win+Alt+V` 唤出主面板，输入关键词或按类型、来源和收藏夹筛选。
+3. 单击条目或按 `Enter`。主面板会先复制内容，再尝试贴回原来的输入框。可在设置中关闭自动粘贴，只复制内容。
+
+| 快捷键 | 作用 |
+| --- | --- |
+| `↑` `↓` | 在列表中移动选择 |
+| `Enter` | 使用选中条目 |
+| `Delete` | 删除选中条目 |
+| `Ctrl+P` | 固定或取消固定记录 |
+| `Ctrl+F` | 聚焦搜索框 |
+| `Esc` | 关闭面板或浮动列表 |
+
+### 查找和整理
+
+- 历史按时间分组，支持搜索文本、文件名和来源应用。结果较多时，可前往首页、上一页、下一页或末页。
+- 在主面板或紧凑列表中悬停可查看已保存的长文本、文件路径或图片。捕获时如有截断，预览会提示。
+- 固定常用条目，或通过星标把条目放入收藏夹。删除收藏夹会保留其中的历史记录。误删单条记录后可在底部提示消失前撤销。
+- 右键菜单提供粘贴为纯文本、图片另存为和 Bing 搜索等操作。
+
+### 面板和偏好
+
+- 单击标题栏图钉可临时保持主面板打开。启用「默认保持主面板打开」后，粘贴或切换应用时面板仍然可见。旧的「粘贴后保持」偏好会迁移到此设置。
+- 启用浮动剪贴板后，在支持的输入框内按住鼠标左键不动即可唤出浮动按钮。松开后将指针移到按钮上可展开紧凑列表。也可开启拖选文字后显示浮动按钮。
+- 设置中可调整快捷键、浅色或深色主题、图片预览大小、面板位置和开机启动。显示语言支持简体中文和英文，保存后重启生效。
+- 托盘菜单可暂停或恢复捕获、打开设置和检查更新。启动时检查更新可以关闭，程序只读取版本信息，安装由用户决定。
+
+### 历史和备份
+
+普通历史保留上限只计算未固定且未收藏的记录。**设为 `0` 会清理现有普通历史，以后新增的普通记录也会立即清理。** 如需全部保留，请勾选「无上限保存历史」。降低上限需要删除记录时，先核对提示中的清理数量。
+
+默认数据目录为 `%LOCALAPPDATA%\ClipBar\`。使用 `--data-dir` 或便携模式时，以「打开数据目录」显示的位置为准。
+
+```text
+history.db     剪贴板历史（SQLite）
+images\        图片文件
+settings.json  设置
+app.log        运行日志
+backups\       旧数据库升级前的快照（如有）
+```
+
+「清空当前历史」会删除活动历史中的固定项和收藏项，保留空收藏夹。`backups\` 内的升级快照可能含有敏感历史，不会随清空操作删除，也没有自动清理期限。快照不包含图片文件和设置，完整备份时请另行保存这些文件。
+
+### 界面预览
+
+| 浅色示例 | 深色示例 |
+| --- | --- |
+| ![搜索高亮](site/assets/screens/search-light-detail.webp) | ![搜索高亮](site/assets/screens/search-dark-detail.webp) |
+| ![固定记录](site/assets/screens/pinned-light-detail.webp) | ![固定记录](site/assets/screens/pinned-dark-detail.webp) |
+| ![紧凑列表](site/assets/screens/compact-light.webp) | ![紧凑列表](site/assets/screens/compact-dark.webp) |
 
 ## 已知限制
 
-- 仅支持 Windows x64；不做云同步，历史只在本机。
-- 普通权限实例不会向提权窗口注入 `Ctrl+V`（系统限制），这种情况可在目标窗口手动粘贴。
-- 历史可能包含敏感内容：请按需暂停捕获、配置排除应用，或用「清空全部历史」一次性清除。
-- 剪贴板内容、设置文件与其中的路径字段一律按不可信输入处理，不会执行其中任何代码。
+- 仅提供 Windows x64 构建。普通权限实例不会自动粘贴到管理员权限窗口。无法确认目标输入框时，请检查提示并手动粘贴。
+- 历史保存在本机，不做云同步。使用 Bing 搜索时，检索词会发送给 Bing，可在设置中关闭此菜单项。
+- 历史可能包含敏感内容，清空操作无法保证安全擦除。可暂停捕获、按进程名排除应用，或关闭图片、文件和 HTML 捕获。
 
 ## 安全
 
-发现安全问题请通过仓库的 **Security → Report a vulnerability** 私下报告，不要在公开 Issue 中贴出可利用细节。
+发现安全问题，请通过[维护者主页](https://github.com/xiaopeng66)列出的邮箱私下报告，避免公开披露可利用的细节。
 
 ## 贡献
 
-欢迎提交 Issue 与改进建议。报告问题时请先移除真实剪贴板内容、账号信息和其他个人数据。
+欢迎提交改进建议和 Pull Request。请先移除真实剪贴板内容、账号信息和其他个人数据。
 
 ## 许可
 

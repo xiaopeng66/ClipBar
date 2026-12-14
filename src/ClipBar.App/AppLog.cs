@@ -43,11 +43,43 @@ public static class AppLog
         {
             var directory = Path.Combine(Path.GetTempPath(), "ClipBar");
             Directory.CreateDirectory(directory);
-            File.AppendAllText(
-                Path.Combine(directory, "app.log"),
-                $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {message}{Environment.NewLine}");
+            var path = Path.Combine(directory, "app.log");
+            lock (Gate)
+            {
+                RotateFallbackIfNeeded(path);
+                File.AppendAllText(
+                    path,
+                    $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {message}{Environment.NewLine}");
+            }
         }
         catch
+        {
+        }
+    }
+
+    /// <summary>
+    /// The fallback must not become an unbounded sink when the main log stays unwritable: it gets
+    /// the same 1 MiB / one-predecessor rotation as the main path (F-086).
+    /// </summary>
+    private static void RotateFallbackIfNeeded(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length < MaxBytes)
+            {
+                return;
+            }
+
+            var previous = path + ".1";
+            if (File.Exists(previous))
+            {
+                File.Delete(previous);
+            }
+
+            File.Move(path, previous);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
         }
     }

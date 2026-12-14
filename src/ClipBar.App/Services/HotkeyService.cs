@@ -1,3 +1,4 @@
+using ClipBar.App.Localization;
 using System.Windows.Input;
 using System.Windows.Interop;
 using ClipBar.App.Platform;
@@ -53,8 +54,8 @@ public sealed class HotkeyService : IDisposable
         {
             var code = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
             error = code == 1409
-                ? "这个快捷键已经被其他程序占用。"
-                : $"注册快捷键失败（错误码 {code}）。";
+                ? L.Get("Hotkey.Occupied")
+                : L.Format("Hotkey.RegisterFailed", code);
 
             // Put the previous combo back so the app stays usable.
             if (previous is not null
@@ -102,14 +103,14 @@ public sealed class HotkeyService : IDisposable
 
         if (string.IsNullOrWhiteSpace(hotkey))
         {
-            error = "快捷键不能为空。";
+            error = L.Get("Hotkey.Empty");
             return false;
         }
 
         var parts = hotkey.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (parts.Length < 2)
         {
-            error = "快捷键至少需要一个修饰键和一个按键，例如 Win+Shift+V。";
+            error = L.Get("Hotkey.ModifierRequired");
             return false;
         }
 
@@ -133,7 +134,7 @@ public sealed class HotkeyService : IDisposable
                     modifiers |= NativeMethods.ModShift;
                     break;
                 default:
-                    error = $"不认识的修饰键：{parts[i]}";
+                    error = L.Format("Hotkey.UnknownModifier", parts[i]);
                     return false;
             }
         }
@@ -141,14 +142,14 @@ public sealed class HotkeyService : IDisposable
         var keyName = parts[^1];
         if (!Enum.TryParse<Key>(keyName, ignoreCase: true, out var key))
         {
-            error = $"不认识的按键：{keyName}";
+            error = L.Format("Hotkey.UnknownKey", keyName);
             return false;
         }
 
         virtualKey = (uint)KeyInterop.VirtualKeyFromKey(key);
         if (virtualKey == 0)
         {
-            error = $"不支持的按键：{keyName}";
+            error = L.Format("Hotkey.UnsupportedKey", keyName);
             return false;
         }
 

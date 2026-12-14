@@ -1,5 +1,6 @@
-﻿using System.Diagnostics;
-using System.IO;
+﻿using ClipBar.App.Localization;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Automation;
@@ -10,12 +11,19 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using ClipBar.App.Platform;
+using ClipBar.App.Controls;
 using ClipBar.App.Services;
+using ClipBar.App.ViewModels;
 using ClipBar.Core.Clipboard;
 using ClipBar.Core.Models;
 using Wpf.Ui.Controls;
 
 namespace ClipBar.App;
+
+// Only unsafe presentation effects are replaceable; origin capture, routing and paste stay real.
+internal sealed record CompactPresentationEffects(Action<Window?> Reveal, Action Hide,
+    Action Cancelled, Action<PasteDiagnostic>? Diagnostic = null, Action<Action>? DeferActivation = null,
+    Action? Activate = null, Action? FocusRows = null, Func<bool>? IsVisible = null);
 
 /// <summary>
 /// The compact clipboard list the floating bar opens on hover: recent clips only — no search, no
@@ -34,54 +42,36 @@ public partial class CompactPanelWindow : Window
 
     private const double ScreenMargin = 6;
 
-    /// <summary>One compact row: the 32 DIP button plus its 2 DIP margin and 1 DIP hairline.</summary>
-    private const double RowHeight = 35;
-
-    /// <summary>Rows that fit the 420 DIP viewport; matches the ScrollViewer's MaxHeight.</summary>
+    /// <summary>The row includes the button, its 2 DIP margin and 1 DIP hairline.</summary>
+    private const double RowHeight = CompactImagePresentation.RowHeight;
     private const int MaxVisibleRows = 12;
+    // A dense viewport has up to 14 residents. Only feed enough replacements to keep
+    // the shared workers busy, rather than requesting all 14 alongside those residents.
+    private const int ConcurrentDpiReplacements = ImageAdmissionLimits.RunningDecodes;
 
     private readonly IClipRepository _repository;
     private readonly PasteService _pasteService;
     private readonly Func<AppSettings> _settings;
     private readonly double _preferredWidth;
     private double _preferredHeight = 260;
-    private IntPtr _target;
+    private double _chromeHeight;
+    private DpiScale? _thumbnailDpi;
+    private Task<PasteOriginEvidence>? _originCapture;
+    private PasteOriginEvidence? _origin;
+    private long _openingVersion;
+    private CancellationTokenSource? _openingCancellation;
     private bool _closing;
+    // A normal paste Hide keeps its request alive; closing/replacing this instance does not.
+    private readonly CancellationTokenSource _pasteLifetime = new();
     private bool _pasting;
-
-    /// <summary>
-    /// How long the hide fade runs before <see cref="Window.Hide"/>. The window stays hit-testable
-    /// during the fade so a click that dismisses the bar is not delivered to the window underneath.
-    /// </summary>
-    private const int HideFadeMs = 45;
+    private readonly PointerSelectionController _pointerSelection;
+    private long _rowPublicationVersion;
+    private bool _thumbnailViewportRefreshQueued;
+    private DpiScale? _pendingDpiRefit;
+    private bool _dpiRefitScheduled;
 
     /// <summary>Click-to-paste span, for the timing line in the log.</summary>
     private readonly System.Diagnostics.Stopwatch _pasteWatch = new();
-
-    /// <summary>Fades the window out while it stays on screen, so nothing re-hit-tests beneath it.</summary>
-    private void AnimateHide()
-    {
-        var hwnd = new WindowInteropHelper(this).Handle;
-        if (hwnd == IntPtr.Zero)
-        {
-            return;
-        }
-
-        // A layered-window alpha fade: the window stays on screen but reads as gone, and no
-        // re-hit-test can deliver a stray click under the released button. WPF's
-        // AllowsTransparency=false windows need the style bit set before SetLayeredWindowAttributes
-        // accepts the call.
-        var style = NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GwlExStyle).ToInt64();
-        if ((style & NativeMethods.WsExLayered) == 0)
-        {
-            NativeMethods.SetWindowLongPtr(
-                hwnd,
-                NativeMethods.GwlExStyle,
-                new IntPtr(style | NativeMethods.WsExLayered));
-        }
-
-        NativeMethods.SetLayeredWindowAttributes(hwnd, 0, 0, NativeMethods.LwaAlpha);
-    }
 
     /// <summary>
     /// Set when the floating bar opens the list: the list must not activate, or the app the user
@@ -123,12 +113,39 @@ public partial class CompactPanelWindow : Window
     /// </summary>
     private OutsideClickHook? _outsideClick;
 
+    private readonly Func<FrameworkElement, bool> _pointerInsideRow;
+    private readonly Func<Rect>? _dpiWorkArea;
+    private readonly CompactPresentationEffects? _presentationEffects;
+
     public CompactPanelWindow(
         IClipRepository repository,
         PasteService pasteService,
         Func<AppSettings> settings)
+        : this(repository, pasteService, settings, PointerInside.HistoryRowBody) { }
+
+    internal CompactPanelWindow(
+        IClipRepository repository,
+        PasteService pasteService,
+        Func<AppSettings> settings,
+        Func<FrameworkElement, bool> pointerInsideRow,
+        PointerSelectionEnvironment? pointerEnvironment = null,
+        Func<Rect>? dpiWorkArea = null,
+        CompactPresentationEffects? presentationEffects = null)
     {
+        _presentationEffects = presentationEffects;
+        _pointerInsideRow = pointerInsideRow;
+        _dpiWorkArea = dpiWorkArea;
         InitializeComponent();
+        _pointerSelection = new PointerSelectionController(RowList, CompactTargetFromSource,
+            IsCurrentCompactTarget, CommitCompactPointerSelection,
+            pointerEnvironment ?? PointerSelectionEnvironment.Native with { InsideRowBody = _pointerInsideRow });
+        RowList.AddHandler(ScrollViewer.ScrollChangedEvent,
+            new ScrollChangedEventHandler((_, _) => QueueThumbnailViewportRefresh()));
+        RowList.ItemContainerGenerator.StatusChanged += (_, _) => QueueThumbnailViewportRefresh();
+        RowList.SelectionChanged += (_, _) =>
+        {
+            if (_pointerSelection.IsActive) _pointerSelection.NotifyInputChanged();
+        };
         _preferredWidth = Width;
         _repository = repository;
         _pasteService = pasteService;
@@ -138,28 +155,195 @@ public partial class CompactPanelWindow : Window
         Closed += (_, _) =>
         {
             _closing = true;
+            _openingCancellation?.Cancel();
+            _openingCancellation?.Dispose();
+            _openingCancellation = null;
+            RowList.LayoutUpdated -= RefreshThumbnailsAfterLayout;
+            // Cleanup after a completed paste must not cancel its sequence-guarded text restore.
+            // User close/replacement while the request is still active must retire it instead.
+            if (_pasting) _pasteLifetime.Cancel();
+            _pasteLifetime.Dispose();
+            CancelPointerSelection(clearSelection: true);
+            _pointerSelection.Dispose();
+            foreach (var row in RowList.Items.OfType<CompactRow>()) row.Dispose();
             _outsideClick?.Dispose();
             _outsideClick = null;
         };
     }
 
-    /// <summary>Fills the list and shows the popup next to the cursor.</summary>
-    public async Task ShowAtCursorAsync()
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
     {
-        KeyboardSelectionEnabled = true;
-
-        // Capture the paste target BEFORE we are shown: once this window is up it owns the
-        // foreground, and the clip must land in the app the user came from.
-        var foreground = NativeMethods.GetForegroundWindow();
-        var target = foreground;
-        if (!PasteTarget.WorthCapturing(foreground, SelfProcessId, PidOf))
+        base.OnDpiChanged(oldDpi, newDpi);
+        if (_closing) return;
+        if (_heightPreMeasured && _visibleRows > 0
+            && (oldDpi.DpiScaleX != newDpi.DpiScaleX || oldDpi.DpiScaleY != newDpi.DpiScaleY))
         {
-            // A launcher window can be the foreground; fall back to the previous window this
-            // app tracked when that happens.
-            target = _lastKnownTarget;
+            _pendingDpiRefit = newDpi;
+            QueueDpiRefit();
         }
+        UpdateThumbnailDpi(newDpi);
+    }
 
-        await ShowCoreAsync(target, anchor: null, noActivate: false).ConfigureAwait(true);
+    private void QueueDpiRefit()
+    {
+        if (_closing || _dpiRefitScheduled) return;
+        _dpiRefitScheduled = true;
+        // HwndTarget applies its suggested rectangle after this notification, and HwndSource
+        // then posts SetLayoutSize at Loaded. Run after both, using the monitor of the moved HWND.
+        _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(ApplyDpiRefit));
+    }
+
+    private void ApplyDpiRefit()
+    {
+        var pending = _pendingDpiRefit;
+        _pendingDpiRefit = null;
+        try
+        {
+            if (_closing || pending is not { } dpi) return;
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero)
+            {
+                var area = _dpiWorkArea?.Invoke() ?? WorkAreaForWindow(hwnd);
+                if (area.Width > 0 && area.Height > 0)
+                {
+                    FitToWorkArea(area.Width / dpi.DpiScaleX, area.Height / dpi.DpiScaleY,
+                        workAreaScale: 1, rowScaleY: dpi.DpiScaleY);
+                    // Clamp the actual resized frame, not the suggested rectangle or a DIP estimate.
+                    if (!_closing && !_pendingDpiRefit.HasValue) ClampToWorkArea(hwnd, area, dpi);
+                }
+            }
+        }
+        finally { _dpiRefitScheduled = false; }
+
+        // A size write can deliver another DPI message. Finish that refit before admitting,
+        // and let WPF arrange the resulting viewport on a separate dispatcher pass.
+        if (_pendingDpiRefit.HasValue) QueueDpiRefit();
+        else QueueThumbnailViewportRefresh();
+    }
+
+    internal void UpdateThumbnailDpi(DpiScale dpi)
+    {
+        if (_closing || _thumbnailDpi is { } previous
+            && previous.DpiScaleX == dpi.DpiScaleX && previous.DpiScaleY == dpi.DpiScaleY) return;
+        _thumbnailDpi = dpi;
+        QueueThumbnailViewportRefresh();
+    }
+
+    private bool MatchesLatestThumbnailDpi(ImageRequestKey key)
+    {
+        if (_thumbnailDpi is not { } dpi) return true;
+        var bounds = CompactImagePresentation.PixelBounds(dpi);
+        return key.PixelWidth == bounds.Width && key.PixelHeight == bounds.Height;
+    }
+
+    private void QueueThumbnailViewportRefresh()
+    {
+        if (_closing || _dpiRefitScheduled || _thumbnailViewportRefreshQueued) return;
+        _thumbnailViewportRefreshQueued = true;
+        _ = Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+        {
+            _thumbnailViewportRefreshQueued = false;
+            RefreshThumbnailViewport();
+        }));
+    }
+
+    private void RefreshThumbnailsAfterLayout(object? sender, EventArgs e)
+    {
+        RowList.LayoutUpdated -= RefreshThumbnailsAfterLayout;
+        QueueThumbnailViewportRefresh();
+    }
+
+    private static bool LayoutPending(UIElement element) => !element.IsMeasureValid || !element.IsArrangeValid;
+
+    private void RefreshThumbnailViewport()
+    {
+        // This pass may have been posted before the DPI notification arrived.
+        if (_closing || !_rowsLoaded || _dpiRefitScheduled) return;
+        var viewport = FindVisual<ScrollContentPresenter>(RowList);
+        if (viewport is null) return;
+        if (LayoutPending(RowList) || LayoutPending(viewport)
+            || viewport.TemplatedParent is ScrollViewer viewer && LayoutPending(viewer)
+            || FindVisual<VirtualizingStackPanel>(viewport) is { } panel && LayoutPending(panel))
+        {
+            // ScrollViewer can invalidate layout again while applying a queued scroll command.
+            // Wait for real layout progress rather than polling a hidden or detached viewport.
+            RowList.LayoutUpdated -= RefreshThumbnailsAfterLayout;
+            RowList.LayoutUpdated += RefreshThumbnailsAfterLayout;
+            return;
+        }
+        if (viewport.ActualHeight <= 0 || viewport.ActualWidth <= 0) return;
+        var admitted = new List<CompactRow>();
+        var first = -1;
+        var last = -1;
+        var clip = new Rect(viewport.RenderSize);
+        for (var i = 0; i < RowList.Items.Count; i++)
+        {
+            if (RowList.ItemContainerGenerator.ContainerFromIndex(i) is not ListBoxItem container
+                || RowList.Items[i] is not CompactRow row) continue;
+            var overlap = new Rect(container.TranslatePoint(new Point(), viewport), container.RenderSize);
+            overlap.Intersect(clip);
+            // Rect.IntersectsWith counts edges touching as visible. That boundary row belongs
+            // to overscan, not to the visible band (allowing for DIP conversion roundoff).
+            if (overlap.IsEmpty || overlap.Width <= 0 || overlap.Height <= 0.000001) continue;
+            admitted.Add(row);
+            if (first < 0) first = i;
+            last = i;
+        }
+        if (first > 0 && RowList.Items[first - 1] is CompactRow previous) admitted.Add(previous);
+        if (last >= 0 && last + 1 < RowList.Items.Count && RowList.Items[last + 1] is CompactRow next) admitted.Add(next);
+
+        // First retire off-band leases and superseded requests. A recycled binding may read
+        // Thumbnail while this happens, but neither binding reads nor retries admit work.
+        var admittedSet = admitted.ToHashSet();
+        foreach (var row in RowList.Items.OfType<CompactRow>())
+            if (!admittedSet.Contains(row)) row.ReleaseUnrealizedThumbnail();
+        var dpi = _thumbnailDpi ?? VisualTreeHelper.GetDpi(RowList);
+        foreach (var row in admitted) row.PrepareThumbnail(dpi);
+        // Then submit visible rows before the single overscan row on either side.
+        var replacements = ConcurrentDpiReplacements - admitted.Count(row => row.HasPendingReplacement);
+        foreach (var row in admitted)
+            if (row.StartQueuedThumbnail(allowReplacement: replacements > 0)) replacements--;
+    }
+
+    private static T? FindVisual<T>(DependencyObject visual) where T : DependencyObject
+    {
+        if (visual is T result) return result;
+        for (var index = 0; index < VisualTreeHelper.GetChildrenCount(visual); index++)
+            if (FindVisual<T>(VisualTreeHelper.GetChild(visual, index)) is { } child) return child;
+        return null;
+    }
+
+    /// <summary>Fills the list and shows the popup next to the cursor.</summary>
+    public Task ShowAtCursorAsync() => ShowAtCursorAsync(_pasteService.SnapshotForeground());
+
+    internal Task ShowAtCursorAsync(PasteWindowSnapshot origin, IReadOnlyList<ClipItem>? preloaded = null,
+        Action? beforeReveal = null)
+    {
+        if (_closing || _pasting) return Task.CompletedTask;
+        KeyboardSelectionEnabled = true;
+        _openingCancellation?.Cancel();
+        _openingCancellation?.Dispose();
+        _openingCancellation = new CancellationTokenSource();
+        var version = ++_openingVersion;
+        _origin = null;
+        _originCapture = _pasteService.CaptureOriginAsync(origin,
+            () => !_closing && version == _openingVersion, _openingCancellation.Token);
+        return ShowCoreAsync(origin.Window, anchor: null, noActivate: false, preloaded, beforeReveal);
+    }
+
+    private FloatingPasteSender? _floatingSender;
+
+    internal void SetGestureOrigin(Task<PasteOriginEvidence> evidence, FloatingPasteSender? sender = null)
+    {
+        if (_closing || _pasting) return;
+        _floatingSender = sender;
+        if (ReferenceEquals(_originCapture, evidence)) return;
+        _openingCancellation?.Cancel();
+        _openingCancellation?.Dispose();
+        _openingCancellation = new CancellationTokenSource();
+        ++_openingVersion;
+        _origin = null;
+        _originCapture = evidence;
     }
 
     /// <summary>
@@ -178,18 +362,14 @@ public partial class CompactPanelWindow : Window
         _managedByCoordinator = true;
         _insertIntoOwnTextInput = insertIntoOwnTextInput;
 
-        // Not activated on show. The comment below used to require it, but the requirement was
-        // wrong: PasteService re-activates the captured target itself before sending Ctrl+V
-        // (attaching to the foreground thread's input queue), so the paste lands correctly from a
-        // never-activated list. Activating here stole the foreground every time a hover opened the
-        // list, which cancelled an in-place rename (Explorer's F2) the moment its window lost
-        // activation. The own-search-box case was already the exception for the same reason.
+        // A hover must not steal foreground (and cancel in-place rename). The guarded handoff
+        // may make one normal activation of the already-proven editor when a row commits.
         var noActivate = true;
         await ShowCoreAsync(target, anchor, noActivate, preloaded).ConfigureAwait(true);
     }
 
     /// <summary>True when the pointer is over the list; the coordinator keeps it open for this.</summary>
-    public bool IsPointerOver => IsMouseOver;
+    public bool IsPointerOver => IsMouseOver || HistoryHoverPreview.IsPointerOver(this);
 
     /// <summary>
     /// Marks the window as owned by the floating-bar coordinator, which decides when it closes.
@@ -214,40 +394,52 @@ public partial class CompactPanelWindow : Window
             return;
         }
 
-        _target = target;
+        var version = _openingVersion;
+        var token = _openingCancellation?.Token ?? _pasteLifetime.Token;
+        bool MayPublish() => !_closing && !_pasting && version == _openingVersion && !token.IsCancellationRequested;
+        if (!MayPublish()) return;
 
+        // Preparation/prewarm is data only. A raw target HWND cannot establish paste authority.
         var rows = preloaded;
         if (rows is null)
         {
-            var limit = Math.Clamp(_settings().MaxItems, 10, MaxRowsCeiling);
-            rows = await _repository
-                .QueryAsync(ClipFilter.All, search: null, limit: limit)
-                .ConfigureAwait(true);
+            try
+            {
+                rows = await _repository
+                    .QueryAsync(ClipFilter.All, search: null, limit: MaxRowsCeiling, cancellationToken: token)
+                    .ConfigureAwait(true);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
         }
 
         // Rows are plain data; the ListBox builds only the ones inside the viewport. Building each
         // row as real WPF elements cost ~200 ms per 60 rows, so a 400-clip history kept the UI
         // thread busy for 1.2 s after the list was already on screen.
         // The first row is marked so its separator (drawn on the row's top edge) is skipped.
-        RowList.ItemsSource = rows
-            .Select((row, index) => new CompactRow(row, index == 0))
-            .ToList();
+        if (!MayPublish()) return;
+        CancelPointerSelection(clearSelection: true);
+        if (!MayPublish()) return;
+        _rowPublicationVersion++;
+        Action queueViewportRefresh = QueueThumbnailViewportRefresh;
+        Func<ImageRequestKey, bool> matchesLatestDpi = MatchesLatestThumbnailDpi;
+        var compactRows = rows.Select((row, index) => new CompactRow(row, index == 0,
+            Dispatcher, queueViewportRefresh, matchesLatestDpi)).ToList();
+        RowList.ItemsSource = compactRows;
         RowList.SelectedIndex = -1;
 
-        // The list needs a finite height, or the window's SizeToContent measures it with infinite
-        // height, the virtualising panel realises every row to answer, and the whole point is lost
-        // (measured: 805 ms for 400 rows, slower than building them by hand).
-        _visibleRows = Math.Min(rows.Count, MaxVisibleRows);
-        RowList.Height = _visibleRows * RowHeight;
+        // Every kind uses the same row geometry; later fit the complete viewport at its DPI.
+        _visibleRows = Math.Min(compactRows.Count, MaxVisibleRows);
+        RowList.Height = ViewportHeightAtScale(1, trimDivider: false);
 
         EmptyText.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         FooterText.Text = rows.Count == 0
-            ? "复制点内容再来"
+            ? L.Get("Compact.CopyHint")
             : KeyboardSelectionEnabled
-                ? $"{rows.Count} 条 · ↑/↓ 选择 · Enter 粘贴 · Esc 关闭"
-                : $"{rows.Count} 条 · 点击即粘贴 · Esc 关闭";
+                ? L.Format("Compact.KeyboardHint", rows.Count)
+                : L.Format("Compact.ClickHint", rows.Count);
 
         _rowsLoaded = true;
+        QueueThumbnailViewportRefresh();
 
         // Create the HWND now. The first Show() on a window with no handle builds the window
         // manager object and pays the whole template/layout pass — measured at ~45 ms right on
@@ -260,7 +452,7 @@ public partial class CompactPanelWindow : Window
         MeasurePreferredSize();
     }
 
-    /// <summary>Rows the viewport is sized for; set by <see cref="PrepareAsync"/>.</summary>
+    /// <summary>The complete prefix of rows the viewport is sized for.</summary>
     private int _visibleRows;
 
     private void MeasurePreferredSize()
@@ -274,38 +466,29 @@ public partial class CompactPanelWindow : Window
         if (desired > 0)
         {
             Height = _preferredHeight = desired;
+            // Capture chrome once, before any target-DPI rounding or work-area cap.
+            _chromeHeight = Math.Max(0, desired - ViewportHeightAtScale(1, trimDivider: false));
             _heightPreMeasured = true;
         }
     }
 
     /// <summary>WPF owns sizing; native placement remains strictly position-only.</summary>
     internal (double Width, double Height) FitToWorkArea(double workWidth, double workHeight, double scale)
+        => FitToWorkArea(workWidth, workHeight, scale, scale);
+
+    private (double Width, double Height) FitToWorkArea(double workWidth, double workHeight, double workAreaScale, double rowScaleY)
     {
         MeasurePreferredSize();
-        PanelPlacement.ConstrainToWorkArea(this, workWidth, workHeight, scale, margin: ScreenMargin);
-        var fitted = PanelPlacement.FitSize(_preferredWidth, PreferredHeightAtScale(scale),
-            workWidth, workHeight, scale, ScreenMargin);
+        PanelPlacement.ConstrainToWorkArea(this, workWidth, workHeight, workAreaScale, margin: ScreenMargin);
+        var fitted = PanelPlacement.FitSize(_preferredWidth, PreferredHeightAtScale(rowScaleY),
+            workWidth, workHeight, workAreaScale, ScreenMargin);
         Width = fitted.Width;
         Height = fitted.Height;
         BoundViewportToHeight(fitted.Height);
         return fitted;
     }
 
-    /// <summary>
-    /// Sizes the viewport to a whole number of rendered rows.
-    /// <para>
-    /// <see cref="RowHeight"/> is the template's DIP geometry, but what the layout actually draws
-    /// is a whole number of device pixels: the 42 DIP button plus its 1 DIP separator is 53.75 px
-    /// at 125% and snaps down to about 53, so nine rows take 477 px while nine times 43 DIP is
-    /// 484. The spare seven pixels showed the next row's separator as a lone line at the bottom of
-    /// the panel — the row that "was cut down to just its divider".
-    /// </para>
-    /// <para>
-    /// The scroll host cannot answer this: it counts its viewport in whole items, so the overflow
-    /// is invisible to it. Computing the row in device pixels and flooring it is what the layout
-    /// itself does.
-    /// </para>
-    /// </summary>
+    /// <summary>Sizes the viewport for complete rows at the current device scale.</summary>
     private void FitViewportToRows()
     {
         Height = Math.Min(PreferredHeightAtScale(VisualTreeHelper.GetDpi(this).DpiScaleY), MaxHeight);
@@ -318,23 +501,28 @@ public partial class CompactPanelWindow : Window
         {
             return _preferredHeight;
         }
+        RowList.Height = ViewportHeightAtScale(scale, trimDivider: true);
+        return _chromeHeight + RowList.Height;
+    }
+
+    private double ViewportHeightAtScale(double scale, bool trimDivider)
+    {
         var targetScale = scale > 0 && double.IsFinite(scale) ? scale : 1;
-        var rowPixels = Math.Max(1, Math.Floor(RowHeight * targetScale));
-        // One device pixel of slack. A row draws its hairline on its top edge, so sizing the
-        // viewport to an exact row multiple can leave that first pixel of the next row inside
-        // the viewport when DIPs map to fractional pixels (35 DIP -> 43.75 px at 125%). The
-        // leaked pixel reads as a stray divider under the last full row.
-        var viewportPixels = Math.Max(rowPixels, _visibleRows * rowPixels - 1);
-        // Always derive from the baseline, never from a previously rounded/capped viewport.
-        RowList.Height = viewportPixels / targetScale;
-        return _preferredHeight - _visibleRows * RowHeight + RowList.Height;
+        // WPF rounds the button and separator separately, but measures the two margins
+        // together. At 150% the row is 48 + 3 + 2 = 53 px, not 54 px.
+        var dividerPixels = Math.Round(targetScale);
+        var rowPixels = Math.Max(1, Math.Round((RowHeight - 3) * targetScale) + Math.Round(2 * targetScale) + dividerPixels);
+        var pixels = _visibleRows * rowPixels;
+        // Match the panel's rounded -1 DIP margin; don't expose the next row's separator.
+        if (trimDivider && _visibleRows > 1) pixels -= dividerPixels;
+        return pixels / targetScale;
     }
 
     private void BoundViewportToHeight(double height)
     {
-        // Reserve measured chrome independently of the target DPI's rounded row height.
-        var chromeHeight = Math.Max(0, _preferredHeight - _visibleRows * RowHeight);
-        RowList.MaxHeight = Math.Min(MaxVisibleRows * RowHeight, Math.Max(0, height - chromeHeight));
+        // RowList.Height already limits the viewport to twelve DPI-rounded rows. A second
+        // fixed 420-DIP cap would clip the twelfth row where chrome rounds up (e.g. 150%).
+        RowList.MaxHeight = Math.Max(0, height - _chromeHeight);
     }
 
     /// <summary>
@@ -420,9 +608,15 @@ public partial class CompactPanelWindow : Window
         IntPtr target,
         Window? anchor,
         bool noActivate,
-        IReadOnlyList<ClipItem>? preloaded = null)
+        IReadOnlyList<ClipItem>? preloaded = null,
+        Action? beforeReveal = null)
     {
-        _target = target;
+        if (_closing || _pasting) return;
+        var version = _openingVersion;
+        var token = _openingCancellation?.Token ?? _pasteLifetime.Token;
+        bool Alive() => !_closing && version == _openingVersion && !token.IsCancellationRequested;
+        bool Current() => Alive() && !_pasting;
+        var sender = _floatingSender;
         _noActivate = noActivate;
 
         // The window may have been built by the startup prewarm, which ran before this call chose
@@ -435,8 +629,34 @@ public partial class CompactPanelWindow : Window
             ApplyToolWindowStyle();
         }
 
-        // Prepared while the user was still holding (the common path); otherwise build now.
-        await PrepareAsync(target, preloaded).ConfigureAwait(true);
+        // Proof is captured before this surface activates or any other app window is hidden.
+        // Startup prewarm owns no origin and cannot promote its raw HWND into input authority.
+        var capture = _originCapture ?? Task.FromResult(PasteOriginEvidence.Refused(PasteFailure.NoTarget, Alive));
+        var evidence = await capture.ConfigureAwait(true);
+        if (!Current() || !evidence.IsCurrent()) return;
+        var preparation = PrepareAsync(target, preloaded);
+        var waitedForRows = !preparation.IsCompleted;
+        await preparation.ConfigureAwait(true);
+        if (!Current() || !evidence.IsCurrent() || !_rowsLoaded) return;
+        var selfWindow = new WindowInteropHelper(this).Handle;
+        if (waitedForRows)
+            evidence = await _pasteService.ValidateOriginAsync(evidence, token, sender, selfWindow).ConfigureAwait(true);
+        if (!Current() || !evidence.IsCurrent()) return;
+        if (_pasteService.CheckOrigin(evidence, sender, selfWindow) is { } failure && failure != PasteFailure.None)
+            evidence = evidence.Refuse(failure);
+        _origin = evidence;
+        beforeReveal?.Invoke();
+        if (!Current() || !evidence.IsCurrent()) return;
+        // Hiding another window must not become a new source of target/field evidence.
+        if (_pasteService.CheckOrigin(evidence, sender, selfWindow) is { } afterHide && afterHide != PasteFailure.None)
+            _origin = evidence = evidence.Refuse(afterHide);
+
+        if (_presentationEffects is { } effects)
+        {
+            effects.Reveal(anchor);
+            QueueOpeningActivation(Current, evidence);
+            return;
+        }
 
         if (anchor is null)
         {
@@ -447,8 +667,7 @@ public partial class CompactPanelWindow : Window
             PlaceBelow(anchor);
         }
 
-        // Always true today (both paths pass noActivate: true); a floating list must never take
-        // the foreground on its own — see ShowBelowAsync's comment for the rename case.
+        // Standalone supports keyboard activation; a floating hover must retain editor focus.
         if (_noActivate)
         {
             ShowActivated = false;
@@ -473,7 +692,7 @@ public partial class CompactPanelWindow : Window
         else
         {
             // Cold path (a hover that beat the warm-up): cloak until the first rendered frame.
-            FlashFreeShow.Prepare(this);
+            FlashFreeShow.PrepareGuarded(this, afterFirstFrame: null, () => Current() && evidence.IsCurrent());
             Show();
 
             // Laid out for the first time here, so this is the first point the viewport can be
@@ -488,38 +707,15 @@ public partial class CompactPanelWindow : Window
         // Activation is deferred to the next dispatcher turn: it costs ~25 ms and doing it inline
         // delayed the first painted frame, which is the hitch. Deferred, the list appears at once
         // and takes focus a moment later (Esc and the outside-click handling need it).
-        _ = Dispatcher.BeginInvoke(
-            new Action(() =>
-            {
-                if (_closing || !IsVisible)
-                {
-                    return;
-                }
-
-                // The coordinator-driven list (hover-expand) must NOT activate: the hover fired
-                // while the user was doing something else, and taking the foreground cancels an
-                // in-place rename (Explorer's F2) the moment its window deactivates. Esc still
-                // works through the window's own key handling, and a row click pastes because
-                // PasteService re-activates the captured target itself (it attaches to the
-                // foreground thread's input queue, so the shell's lock does not block it).
-                if (!_noActivate && !_managedByCoordinator)
-                {
-                    Activate();
-                    if (KeyboardSelectionEnabled && RowList.Items.Count > 0)
-                    {
-                        RowList.SelectedIndex = 0;
-                        RowList.Focus();
-                    }
-                }
-            }),
-            DispatcherPriority.Background);
+        QueueOpeningActivation(Current, evidence);
 
         if (!_managedByCoordinator)
         {
             var hwnd = new WindowInteropHelper(this).Handle;
+            _outsideClick?.Dispose();
             _outsideClick = OutsideClickHook.StartForPopup(
                 () => !_closing && !_pasting && IsVisible,
-                (x, y) => IsPointInside(hwnd, x, y),
+                (x, y) => IsPointInside(hwnd, x, y) || HistoryHoverPreview.ContainsPoint(this, x, y),
                 () =>
                 {
                     if (!_closing && !_pasting)
@@ -528,6 +724,30 @@ public partial class CompactPanelWindow : Window
                     }
                 });
         }
+    }
+
+    private void QueueOpeningActivation(Func<bool> current, PasteOriginEvidence evidence)
+    {
+        void ActivateOpening()
+        {
+            bool MayFocus() => !_pasting && current() && evidence.IsCurrent()
+                && (_presentationEffects?.IsVisible?.Invoke() ?? IsVisible);
+            if (!MayFocus()) return;
+            if (!_noActivate && !_managedByCoordinator)
+            {
+                if (_presentationEffects is { } effects) effects.Activate?.Invoke();
+                else Activate();
+                if (MayFocus() && KeyboardSelectionEnabled && RowList.Items.Count > 0)
+                {
+                    RowList.SelectedIndex = 0;
+                    if (!MayFocus()) return;
+                    if (_presentationEffects is { } focusEffects) focusEffects.FocusRows?.Invoke();
+                    else RowList.Focus();
+                }
+            }
+        }
+        if (_presentationEffects is { } presentation) presentation.DeferActivation?.Invoke(ActivateOpening);
+        else _ = Dispatcher.BeginInvoke(new Action(ActivateOpening), DispatcherPriority.Background);
     }
 
     /// <summary>
@@ -605,100 +825,260 @@ public partial class CompactPanelWindow : Window
             NativeMethods.SwpNoSize | NativeMethods.SwpNoZOrder | NativeMethods.SwpNoActivate);
     }
 
-    /// <summary>The last non-self window this app pasted into, for targets like a launcher bar.</summary>
-    private static IntPtr _lastKnownTarget;
-
-    /// <summary>Records the target so a later list can fall back to it.</summary>
-    public static void RememberTarget(IntPtr hwnd)
+    /// <summary>Row data retains its displayed thumbnail while a new DPI request is pending.</summary>
+    private sealed class CompactRow(ClipItem item, bool isFirst, Dispatcher dispatcher,
+        Action queueViewportRefresh, Func<ImageRequestKey, bool> matchesLatestDpi) : INotifyPropertyChanged, IDisposable
     {
-        if (hwnd != IntPtr.Zero)
-        {
-            _lastKnownTarget = hwnd;
-        }
-    }
+        private ImageAdmissionSubscription? _displayedThumbnail;
+        private ImageAdmissionSubscription? _pendingThumbnail;
+        private ImageRequestKey? _requestedThumbnail;
+        private bool _thumbnailRequestQueued;
+        private BitmapSource? _thumbnail;
+        private bool _thumbnailFailed;
+        private bool _disposed;
+        private bool _unrealized = true;
+        private ImageRequestKey? _retriedThumbnail;
+        private CancellationTokenSource? _retryCancellation;
 
-    /// <summary>One row of the compact list. Plain data: the ListBox turns these into visuals.</summary>
-    private sealed class CompactRow(ClipItem item, bool isFirst)
-    {
         public ClipItem Item { get; } = item;
+
+        public double ButtonHeight => RowHeight - 3; // Two margin DIPs and one separator DIP.
 
         /// <summary>True for the top row, whose separator is skipped: nothing precedes it.</summary>
         public bool IsFirst { get; } = isFirst;
 
-        public string Title { get; } = TitleOf(item);
+        public string Title { get; } = ClipItemViewModel.BuildTitle(item);
 
-        public SymbolRegular Glyph { get; } = item.Kind == ClipKind.Files
-            ? SymbolRegular.Document24
-            : SymbolRegular.TextBulletListSquare24;
+        public bool IsTruncated => Item.IsTruncated;
 
-        /// <summary>True when this row has a decoded thumbnail instead of the glyph.</summary>
-        public bool HasThumbnail { get; } = item.Kind == ClipKind.Image
-            && item.ImagePath is { } path
-            && File.Exists(path);
+        public string TruncationDescription => ClipItemViewModel.DescribeTruncation(Item);
 
-        /// <summary>The 56px thumbnail, or null. Decoded once, on first binding.</summary>
-        public ImageSource? Thumbnail { get; } = item.Kind == ClipKind.Image
-            && item.ImagePath is { } imagePath
-            && File.Exists(imagePath)
-                ? TryLoadThumbnail(imagePath)
-                : null;
+        public string AccessibleName => ClipItemViewModel.BuildAccessibleName(Title, IsTruncated);
+
+        public bool HasThumbnail => _thumbnail is not null;
+
+        /// <summary>Binding only reads published pixels. The viewport owns all admission.</summary>
+        public ImageSource? Thumbnail => _thumbnail;
+
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        private bool CanRequestThumbnail => !_disposed && !_thumbnailFailed && Item.Kind == ClipKind.Image
+            && !string.IsNullOrWhiteSpace(Item.ImagePath);
+
+        internal bool HasPendingReplacement => _displayedThumbnail is not null && _pendingThumbnail is not null;
+
+        internal void PrepareThumbnail(DpiScale dpi)
+        {
+            if (_disposed) return;
+            _unrealized = false;
+            if (!CanRequestThumbnail) return;
+            var bounds = CompactImagePresentation.PixelBounds(dpi);
+            var key = new ImageRequestKey(Item.Id, $"{Item.Hash}:{Item.ImageWidth}x{Item.ImageHeight}",
+                Item.ImagePath!, ImageUse.CroppedThumbnail, bounds.Width, bounds.Height);
+            if (key == _requestedThumbnail) return;
+
+            CancelRetry();
+            _retriedThumbnail = null;
+            _requestedThumbnail = key;
+            _pendingThumbnail?.Dispose();
+            _pendingThumbnail = null;
+            _thumbnailRequestQueued = _displayedThumbnail?.Request.Key != key;
+        }
+
+        /// <returns>True if the request consumes a replacement slot, alongside its displayed lease.</returns>
+        internal bool StartQueuedThumbnail(bool allowReplacement)
+        {
+            if (!_thumbnailRequestQueued || _requestedThumbnail is not { } key) return false;
+            var replacing = _displayedThumbnail is not null;
+            if (replacing && !allowReplacement) return false;
+
+            _thumbnailRequestQueued = false;
+            // PNG can expose 64-bpp pixels: reserve two such target buffers, expressed
+            // as four 32-bpp equivalents. Native codec workspace is still separate.
+            var subscription = ImageAdmissionController.Shared.SubscribeCroppedThumbnail(
+                new ImageDecodeRequest(key, LiveBufferCopies: 4, SourcePath: Item.ImagePath));
+            _pendingThumbnail = subscription;
+            _ = PublishThumbnailAsync(subscription);
+            return replacing;
+        }
+
+        private async Task PublishThumbnailAsync(ImageAdmissionSubscription subscription)
+        {
+            try
+            {
+                ImageBitmapLease? lease;
+                try { lease = await subscription.Completion.ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
+                catch (Exception) { lease = null; } // Observed failure; publish the same glyph fallback.
+                // Always enqueue publication, even for an already-ready shared lease. A binding
+                // read must return before a real image is published, and never runs file I/O.
+                await dispatcher.InvokeAsync(() =>
+                {
+                    // The DPI can already be obsolete even if the arranged-band pass hasn't
+                    // retired this request yet. Retain the last displayed lease in that gap.
+                    if (_disposed || !ReferenceEquals(_pendingThumbnail, subscription)) return;
+                    _pendingThumbnail = null;
+                    if (!matchesLatestDpi(subscription.Request.Key))
+                    {
+                        _requestedThumbnail = null;
+                        subscription.Dispose();
+                        return;
+                    }
+                    var previous = _displayedThumbnail;
+                    try
+                    {
+                        if (lease is null)
+                        {
+                            if (previous is null && subscription.State == ImageAdmissionState.NoImage)
+                                _thumbnailFailed = true;
+                            var retry = subscription.RetryWhenCapacityAvailable;
+                            var key = subscription.Request.Key;
+                            subscription.Dispose();
+                            if (retry is not null && _retriedThumbnail != key)
+                            {
+                                _retriedThumbnail = key;
+                                _retryCancellation = new CancellationTokenSource();
+                                _ = RetryThumbnailAsync(retry, key, _retryCancellation.Token);
+                            }
+                            return; // Keep the bitmap (or badge) instead of flashing an empty slot.
+                        }
+
+                        _thumbnail = lease.Bitmap;
+                        _displayedThumbnail = subscription;
+                        try
+                        {
+                            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Thumbnail)));
+                            if (previous is null) PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(HasThumbnail)));
+                        }
+                        finally { previous?.Dispose(); }
+                    }
+                    finally
+                    {
+                        if (previous is not null) queueViewportRefresh(); // Advance the next DPI batch even after failure.
+                    }
+                }, DispatcherPriority.DataBind).Task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Close canceled this subscription or shut down its owning Dispatcher.
+            }
+        }
+
+        private async Task RetryThumbnailAsync(Task capacity, ImageRequestKey key, CancellationToken token)
+        {
+            try
+            {
+                await capacity.WaitAsync(token).ConfigureAwait(false);
+                await dispatcher.InvokeAsync(() =>
+                {
+                    if (token.IsCancellationRequested || _disposed || _unrealized || _requestedThumbnail != key) return;
+                    // Keep the attempted-key marker: a second refusal cannot register another wait.
+                    CancelRetry();
+                    _thumbnailRequestQueued = true;
+                    queueViewportRefresh(); // Retire the old band and respect replacement limits before retrying.
+                }, DispatcherPriority.Background).Task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+        }
+
+        internal void ReleaseUnrealizedThumbnail()
+        {
+            if (_unrealized) return;
+            _unrealized = true;
+            _requestedThumbnail = null;
+            _retriedThumbnail = null;
+            _thumbnailFailed = false;
+            ClearThumbnail();
+        }
+
+        public void Dispose()
+        {
+            dispatcher.VerifyAccess();
+            if (_disposed) return;
+            _disposed = true;
+            ClearThumbnail();
+        }
+
+        private void CancelRetry()
+        {
+            _retryCancellation?.Cancel();
+            _retryCancellation?.Dispose();
+            _retryCancellation = null;
+        }
+
+        private void ClearThumbnail()
+        {
+            _thumbnailRequestQueued = false;
+            // Clear even recycled bindings before retiring their lease.
+            var wasDisplayed = _thumbnail is not null;
+            _thumbnail = null;
+            try
+            {
+                if (wasDisplayed)
+                {
+                    PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Thumbnail)));
+                    PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(HasThumbnail)));
+                }
+            }
+            finally { ReleaseSubscriptions(); }
+        }
+
+        private void ReleaseSubscriptions()
+        {
+            CancelRetry();
+            _pendingThumbnail?.Dispose();
+            _pendingThumbnail = null;
+            _displayedThumbnail?.Dispose();
+            _displayedThumbnail = null;
+        }
+    }
+
+    private PointerSelectionTarget? CompactTargetFromSource(object? source)
+    {
+        for (var node = source as DependencyObject; node is not null; node = ElementTree.ParentOf(node))
+        {
+            if (ReferenceEquals(node, RowList)) break;
+            if (node is PointerHistoryRowButton { DataContext: CompactRow row } button)
+                return new PointerSelectionTarget(button, row, IdentityOf(row),
+                    button.BindingVersion, _rowPublicationVersion);
+        }
+        return null;
+    }
+
+    private bool IsCurrentCompactTarget(PointerSelectionTarget target)
+        => !_closing && !_pasting && target.PublicationVersion == _rowPublicationVersion
+            && target.Element is PointerHistoryRowButton button && button.BindingVersion == target.BindingVersion
+            && target.Row is CompactRow row && ReferenceEquals(button.DataContext, row)
+            && RowList.Items.Contains(row) && IdentityOf(row) == target.Identity;
+
+    private void CommitCompactPointerSelection(PointerSelectionTarget target)
+    {
+        if (!IsCurrentCompactTarget(target)) return;
+        RowList.SelectedItem = target.Row;
+        if (IsCurrentCompactTarget(target) && ReferenceEquals(RowList.SelectedItem, target.Row))
+            _ = PasteAsync(((CompactRow)target.Row).Item);
     }
 
     private async void Row_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not FrameworkElement { DataContext: CompactRow row } element)
-        {
-            return;
-        }
-
-        // A Button captures the mouse on press and raises Click on release wherever the pointer
-        // is, so pressing a row, dragging off it and letting go used to paste that row. Releasing
-        // away from the row is a cancel, not a choice.
-        if (!PointerInside.Element(element))
-        {
-            AppLog.Write("Compact list: click cancelled (released away from the row)");
-            return;
-        }
-
+        if (sender is not PointerHistoryRowButton { IsNonPointerInvocation: true, DataContext: CompactRow row } button
+            || !RowList.Items.Contains(row) || _closing || _pasting) return;
+        var target = new PointerSelectionTarget(button, row, IdentityOf(row),
+            button.BindingVersion, _rowPublicationVersion);
+        _pointerSelection.NotifyInputChanged();
+        if (!IsCurrentCompactTarget(target)) return;
+        RowList.SelectedItem = row;
+        if (!IsCurrentCompactTarget(target) || !ReferenceEquals(RowList.SelectedItem, row)) return;
         await PasteAsync(row.Item).ConfigureAwait(true);
     }
 
-    private static string TitleOf(ClipItem item) => item.Kind switch
+    private static PointerRowIdentity IdentityOf(CompactRow row)
+        => new(row.Item.Id, row.Item.Hash, row.Item.UpdatedAt, row.Item.IsPinned, row.Item.CollectionId);
+
+    private void CancelPointerSelection(bool clearSelection)
     {
-        ClipKind.Image => "图片 " + item.ImageWidth + "×" + item.ImageHeight,
-        _ => FirstLine(item.Text) is { Length: > 0 } line ? line : "(空)",
-    };
-
-
-    private static string FirstLine(string? text)
-    {
-        if (string.IsNullOrEmpty(text))
-        {
-            return string.Empty;
-        }
-
-        var newline = text.IndexOfAny(['\r', '\n']);
-        var line = newline < 0 ? text : text[..newline];
-        return line.Trim();
-    }
-
-    private static BitmapSource? TryLoadThumbnail(string path)
-    {
-        try
-        {
-            var image = new BitmapImage();
-            image.BeginInit();
-            image.CacheOption = BitmapCacheOption.OnLoad;
-            image.DecodePixelWidth = 56;
-            image.UriSource = new Uri(path, UriKind.Absolute);
-            image.EndInit();
-            image.Freeze();
-            return image;
-        }
-        catch (Exception)
-        {
-            return null;
-        }
+        _pointerSelection.Cancel();
+        if (clearSelection && RowList is not null) RowList.SelectedIndex = -1;
     }
 
     private async Task PasteAsync(ClipItem item)
@@ -708,55 +1088,57 @@ public partial class CompactPanelWindow : Window
             return;
         }
 
+        var cancellationToken = _pasteLifetime.Token;
         _pasting = true;
         _pasteWatch.Restart();
 
-        // The row click is still mid-dispatch: the mouse-up that triggered it happened over this
-        // window. Hiding NOW makes the OS re-hit-test the point under the released button and
-        // deliver a fresh click to whatever is beneath — the app being pasted into. A click into
-        // an in-place rename dismisses it, so the Ctrl+V that follows has no edit to land in and
-        // the paste reads as "did nothing". Keep the window visible but transparent during the
-        // fade so no re-hit-test happens; hide it only after the animation finishes.
-        AnimateHide();
-        await Task.Delay(HideFadeMs).ConfigureAwait(true);
-        Hide();
-        AppLog.Write($"Compact list: hidden at {_pasteWatch.ElapsedMilliseconds} ms");
         try
         {
-            // The gesture began in ClipBar's own search box: insert the text there directly.
-            // Sending Ctrl+V to our own process is refused by the self-paste guard, and there is
-            // no window to activate — the panel is already the foreground.
-            if (_insertIntoOwnTextInput is { } insert)
+            var insert = _insertIntoOwnTextInput;
+            var version = _openingVersion;
+            var capture = _originCapture;
+            var evidence = _origin;
+            if (insert is null && evidence is null && capture is not null)
+                evidence = await capture.ConfigureAwait(true);
+            var selfWindow = new WindowInteropHelper(this).Handle;
+            var sender = _floatingSender;
+            bool Current() => !_closing && version == _openingVersion && !cancellationToken.IsCancellationRequested
+                && (evidence?.IsCurrent() ?? true) && (sender is null || sender.IsPairCurrent(selfWindow));
+            if (!Current()) return;
+
+            // Own-search insertion never uses the desktop or clipboard transaction.
+            if (insert is not null)
             {
                 var inserted = insert(item);
                 AppLog.Write($"Compact list: inserted into own text input = {inserted}");
                 return;
             }
 
-            var target = _target;
-            if (target == IntPtr.Zero || !PasteTarget.WorthCapturing(target, SelfProcessId, PidOf))
-            {
-                RememberTarget(target);
-            }
-
-            var outcome = await _pasteService
-                .PasteAsync(
-                    item, target, paste: true,
-                    new WindowInteropHelper(this).Handle, SelfProcessId,
-                    restoreClipboardAfterPaste: true)
+            // Keep the picker (and the exact sender HWND) alive through the guarded handoff.
+            // Hide/fade must not hand foreground to an unrelated window before the transaction.
+            var target = evidence?.Target ?? default;
+            PasteFailure CheckWrite() => !Current() ? PasteFailure.SessionCancelled
+                : evidence?.CheckWrite(_pasteService.ClipboardSequence) ?? PasteFailure.None;
+            var outcome = await _pasteService.PasteCompactAsync(item, target, selfWindow, cancellationToken,
+                version, Current, CheckWrite, evidence?.Failure ?? PasteFailure.NoTarget, ReportPasteDiagnostic, sender)
                 .ConfigureAwait(true);
             AppLog.Write($"Compact list: paste outcome {outcome} (click->outcome {_pasteWatch.ElapsedMilliseconds} ms)");
             if (outcome == PasteOutcome.CopyFailed)
             {
                 AppLog.Write("Compact paste: clipboard write failed");
             }
-            else if (outcome == PasteOutcome.Cancelled)
+            else if (outcome == PasteOutcome.Cancelled && !_closing)
             {
-                FluentMessageWindow.Toast(
-                    "剪贴板或目标窗口在粘贴前发生变化，已取消自动粘贴。",
+                if (_presentationEffects is { } feedback) feedback.Cancelled();
+                else FluentMessageWindow.Toast(
+                    L.Get("Paste.CancelledReason"),
                     SymbolRegular.Warning24,
-                    "粘贴已取消");
+                    L.Get("Paste.Cancelled"));
             }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // An external close/replacement retires this request, including while queued.
         }
         catch (Exception ex)
         {
@@ -765,16 +1147,20 @@ public partial class CompactPanelWindow : Window
         finally
         {
             _pasting = false;
-            Close();
+            if (!_closing)
+            {
+                if (_presentationEffects is { } effects) effects.Hide();
+                else Hide();
+                Close();
+            }
         }
     }
 
-    private static uint SelfProcessId => (uint)Environment.ProcessId;
-
-    private static uint PidOf(IntPtr hwnd)
+    private void ReportPasteDiagnostic(PasteDiagnostic diagnostic)
     {
-        NativeMethods.GetWindowThreadProcessId(hwnd, out var processId);
-        return processId;
+        try { _presentationEffects?.Diagnostic?.Invoke(diagnostic); }
+        catch { }
+        AppLog.Write($"Compact paste surface={(_managedByCoordinator ? "floating" : "standalone")} stage={diagnostic.Stage} reason={diagnostic.Reason}");
     }
 
     private static bool IsPointInside(IntPtr hwnd, int x, int y)
@@ -812,6 +1198,27 @@ public partial class CompactPanelWindow : Window
         var top = Math.Clamp(cursor.Y, work.Top + marginY, Math.Max(work.Top + marginY, work.Bottom - height - marginY));
 
         _pendingPlacement = (left, top, width, height);
+    }
+
+    private static Rect WorkAreaForWindow(IntPtr hwnd)
+    {
+        var work = WorkArea(NativeMethods.MonitorFromWindow(hwnd, NativeMethods.MonitorDefaultToNearest));
+        return new Rect(work.Left, work.Top, work.Right - work.Left, work.Bottom - work.Top);
+    }
+
+    private static void ClampToWorkArea(IntPtr hwnd, Rect work, DpiScale dpi)
+    {
+        if (!NativeMethods.GetWindowRect(hwnd, out var frame)) return;
+        var width = frame.Right - frame.Left;
+        var height = frame.Bottom - frame.Top;
+        var marginX = Math.Min(Math.Round(ScreenMargin * dpi.DpiScaleX), Math.Max(0, Math.Floor((work.Width - width) / 2)));
+        var marginY = Math.Min(Math.Round(ScreenMargin * dpi.DpiScaleY), Math.Max(0, Math.Floor((work.Height - height) / 2)));
+        var left = (int)Math.Clamp(frame.Left, work.Left + marginX, Math.Max(work.Left + marginX, work.Right - width - marginX));
+        var top = (int)Math.Clamp(frame.Top, work.Top + marginY, Math.Max(work.Top + marginY, work.Bottom - height - marginY));
+        if (left == frame.Left && top == frame.Top) return;
+
+        NativeMethods.SetWindowPos(hwnd, IntPtr.Zero, left, top, 0, 0,
+            NativeMethods.SwpNoSize | NativeMethods.SwpNoZOrder | NativeMethods.SwpNoActivate);
     }
 
     /// <summary>The monitor's work area in physical pixels, matching GetCursorPos and SetWindowPos.</summary>
@@ -885,6 +1292,7 @@ public partial class CompactPanelWindow : Window
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        _pointerSelection.Cancel();
         if (e.Key == Key.Escape)
         {
             Close();

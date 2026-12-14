@@ -1,5 +1,10 @@
 namespace ClipBar.App.Services;
 
+internal enum PasteTargetCaptureRejection
+{
+    None, MissingWindow, InvalidWindow, MissingProcess, Self, MissingThread, ShellSurface, MissingClass, ShellClass,
+}
+
 /// <summary>
 /// Pure guards for the paste keystroke and for capturing the paste target. The panel must never
 /// send Ctrl+V to itself, and a zero or self-owned hwnd must downgrade to a plain copy instead of
@@ -9,15 +14,88 @@ namespace ClipBar.App.Services;
 /// </summary>
 public static class PasteTarget
 {
+    public static PasteTargetIdentity Capture(PasteWindowSnapshot window, uint selfProcessId)
+    {
+        var target = new PasteTargetIdentity(window.Window, window.ProcessId)
+        {
+            ThreadId = window.ThreadId,
+            WindowClass = window.ClassName,
+            Focus = window.Focus,
+        };
+        // Preserve a valid top-level candidate even when focus is unknown so the handoff can
+        // diagnose FocusUnavailable distinctly from NoTarget. Capture is not authorization.
+        return IsSameWindow(target, window, selfProcessId) ? target : default;
+    }
+
+    internal static bool IsSameWindow(PasteTargetIdentity target, PasteWindowSnapshot current, uint selfProcessId)
+        => target.Window != IntPtr.Zero && target.Window == current.Window
+           && current.IsWindow && target.ProcessId != 0 && target.ProcessId == current.ProcessId
+           && current.ProcessId != selfProcessId && target.ThreadId != 0 && target.ThreadId == current.ThreadId
+           && !current.IsShellSurface && !string.IsNullOrWhiteSpace(current.ClassName)
+           && !IsShellSurfaceClass(current.ClassName)
+           && string.Equals(target.WindowClass, current.ClassName, StringComparison.Ordinal);
+
+    /// <summary>Diagnostic only: the first Capture guard rejected by this already-frozen snapshot.</summary>
+    internal static PasteTargetCaptureRejection ClassifyCaptureRejection(PasteWindowSnapshot window, uint selfProcessId)
+    {
+        // Capture/IsSameWindow remain authoritative. Their identity-equality checks compare
+        // fields copied from this same snapshot, so only these guards can reject Capture.
+        // Focus and foreground are deliberately not root-capture rejection conditions.
+        if (window.Window == IntPtr.Zero) return PasteTargetCaptureRejection.MissingWindow;
+        if (!window.IsWindow) return PasteTargetCaptureRejection.InvalidWindow;
+        if (window.ProcessId == 0) return PasteTargetCaptureRejection.MissingProcess;
+        if (window.ProcessId == selfProcessId) return PasteTargetCaptureRejection.Self;
+        if (window.ThreadId == 0) return PasteTargetCaptureRejection.MissingThread;
+        if (window.IsShellSurface) return PasteTargetCaptureRejection.ShellSurface;
+        if (string.IsNullOrWhiteSpace(window.ClassName)) return PasteTargetCaptureRejection.MissingClass;
+        return IsShellSurfaceClass(window.ClassName) ? PasteTargetCaptureRejection.ShellClass : PasteTargetCaptureRejection.None;
+    }
+
+    internal static bool HasVerifiedFocus(PasteTargetIdentity target)
+        => target.Focus.Window != IntPtr.Zero && target.Focus.ProcessId == target.ProcessId
+           && target.Focus.ThreadId != 0 && target.Focus.ThreadId == target.ThreadId
+           && IsSupportedFocusClass(target.Focus.ClassName);
+
+    // Only the actual focused HWND of a standard native edit has field-level identity here.
+    // A browser rendering host, WPF root or arbitrary top-level HWND is not an input field.
+    // Supporting a virtual editor requires a separate verifiable control-identity adapter.
+    internal static bool IsSupportedFocusClass(string? className)
+        => className is "Edit" or "RichEdit" or "RICHEDIT" or "RichEdit20A" or "RichEdit20W"
+            or "RICHEDIT50W" or "RichEditD2DPT";
+
+    public static bool IsCurrent(PasteTargetIdentity target, PasteWindowSnapshot current, uint selfProcessId)
+        => IsSameWindow(target, current, selfProcessId) && HasVerifiedFocus(target)
+           && target.Focus == current.Focus;
+
+    /// <summary>Native snapshot classification only; names are never retained or logged.</summary>
+    internal static bool IsShellHostProcess(string? processName)
+        => string.IsNullOrWhiteSpace(processName)
+           || processName.Equals("StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase)
+           || processName.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase)
+           || processName.Equals("SearchHost", StringComparison.OrdinalIgnoreCase)
+           || processName.Equals("SearchApp", StringComparison.OrdinalIgnoreCase)
+           || processName.Equals("SearchUI", StringComparison.OrdinalIgnoreCase)
+           || processName.Equals("TextInputHost", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsShellSurfaceClass(string className) => className is
+        "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd"
+        or "SHELLDLL_DefView" or "#32768" or "NotifyIconOverflowWindow"
+        or "XamlExplorerHostIslandWindow" or "TopLevelWindowForOverflowXamlIsland"
+        or "TaskListThumbnailWnd" or "MultitaskingViewFrame";
+
     /// <summary>Whether Ctrl+V may be sent to <paramref name="targetHwnd"/>.</summary>
     public static bool CanSendKeys(
         IntPtr targetHwnd,
         IntPtr selfHwnd,
         uint selfProcessId,
         Func<IntPtr, uint> processIdOf)
-        => targetHwnd != IntPtr.Zero
+    {
+        var processId = targetHwnd == IntPtr.Zero ? 0 : processIdOf(targetHwnd);
+        return targetHwnd != IntPtr.Zero
             && targetHwnd != selfHwnd
-            && processIdOf(targetHwnd) != selfProcessId;
+            && processId != 0
+            && processId != selfProcessId;
+    }
 
     /// <summary>
     /// Whether a foreground window is worth capturing as the paste target: our own windows and
@@ -27,6 +105,5 @@ public static class PasteTarget
         IntPtr foregroundHwnd,
         uint selfProcessId,
         Func<IntPtr, uint> processIdOf)
-        => foregroundHwnd != IntPtr.Zero
-            && processIdOf(foregroundHwnd) != selfProcessId;
+        => CanSendKeys(foregroundHwnd, IntPtr.Zero, selfProcessId, processIdOf);
 }

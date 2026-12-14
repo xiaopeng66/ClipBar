@@ -14,7 +14,9 @@ public static class ClipHash
     private static string ContentPayload(ClipItem item) => item.Kind switch
     {
         ClipKind.Text => JsonSerializer.Serialize(new[] { item.Text ?? string.Empty, item.Html ?? string.Empty }),
-        ClipKind.Files => JsonSerializer.Serialize(item.FilePaths.Select(NormalizePath)
+        ClipKind.Files => JsonSerializer.Serialize((item.FilePaths ?? [])
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .Select(path => NormalizePath(path!))
             .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
             .ThenBy(path => path, StringComparer.Ordinal)),
         ClipKind.Image => item.ImagePath ?? string.Empty,
@@ -37,7 +39,8 @@ public static class ClipHash
                 payload.Append(item.Text ?? string.Empty).Append('\n').Append(item.Html ?? string.Empty);
                 break;
             case ClipKind.Files:
-                foreach (var path in item.FilePaths.Select(NormalizePath).OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+                foreach (var path in (item.FilePaths ?? []).Where(x => !string.IsNullOrWhiteSpace(x))
+                             .Select(x => NormalizePath(x!)).OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
                 {
                     payload.Append(path).Append('\n');
                 }

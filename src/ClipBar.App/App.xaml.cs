@@ -1,8 +1,10 @@
 ﻿using System.Diagnostics;
 using System.IO;
+using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
 using ClipBar.App.Platform;
+using ClipBar.App.Localization;
 using ClipBar.App.Services;
 using ClipBar.Core.Clipboard;
 using ClipBar.Core.Models;
@@ -35,6 +37,10 @@ public partial class App : Application
     private CompactPanelWindow? _compactWindow;
     private JsonSettingsStore _settingsStore = null!;
     private AppSettings _settings = null!;
+    private SettingsPersistenceState _settingsPersistence = null!;
+    private RetentionPolicySnapshotV1? _retentionPolicy;
+    private RetentionSettingsSaveCoordinatorV1 _retentionSettingsSaver = null!;
+    private RetentionSettingsSaveRequestV1? _pendingRetentionSettingsSave;
     private SqliteClipRepository _repository = null!;
     private ClipboardMonitor _monitor = null!;
     private HotkeyService _hotkey = null!;
@@ -46,6 +52,7 @@ public partial class App : Application
     private bool _announcedUpdate;
     private MainWindow? _mainWindow;
     private SettingsWindow? _settingsWindow;
+    private readonly SettingsRevealCoordinator _settingsReveal = new();
 
     /// <summary>
     /// The native floating clipboard bar (Raw Input gestures). Null while disabled, and also
@@ -78,10 +85,19 @@ public partial class App : Application
             AppLog.Write("Data directory: " + AppPaths.DataDirectory);
         }
 
+        // Log a failed custom/portable location right away: the single-instance guard below may
+        // exit this process before the deferred warning block runs, and the user would only see
+        // the existing default instance wake up with no explanation (F-085).
+        if (AppPaths.InitializationWarning is { } pathWarning)
+        {
+            AppLog.Write(pathWarning);
+        }
+
         // A second launch only wakes the running instance; --show / --compact are what make
         // the intent explicit at the call site.
         var showOnStart = e.Args.Any(arg => string.Equals(arg, "--show", StringComparison.OrdinalIgnoreCase));
         var compactOnStart = e.Args.Any(arg => string.Equals(arg, "--compact", StringComparison.OrdinalIgnoreCase));
+        var compactStartupOrigin = compactOnStart ? NativePasteEnvironment.SnapshotForeground() : default;
         // Diagnostic-only: keep the panel visible despite outside clicks/deactivation so an
         // isolated UI automation run can observe it. Never persisted and never enabled by default.
         var holdOpenOnStart = e.Args.Any(arg => string.Equals(arg, "--hold-open", StringComparison.OrdinalIgnoreCase));
@@ -109,21 +125,36 @@ public partial class App : Application
             // Normalise on load, not just on save: an older settings.json carries values the
             // current build no longer emits (e.g. ImagePreview "Thumbnail"), and the panel would
             // otherwise receive the raw string.
-            _settings = _settingsStore.Load().Normalize();
+            var settingsLoad = _settingsStore.LoadWithMetadata();
+            _settings = settingsLoad.Settings.Normalize();
+            L.Initialize(_settings.Language);
             ThemeService.Apply(_settings.Theme);
 
             _repository = new SqliteClipRepository(AppPaths.DatabasePath);
             await _repository.InitializeAsync();
 
+            var uninitialisedPolicy = await _repository.GetRetentionPolicyV1Async();
+            var retentionSettings = _settingsStore.LoadRetentionSettingsV1(uninitialisedPolicy.StoreIdentity);
+            var retentionBootstrap = await _repository.BootstrapRetentionPolicyV1Async(retentionSettings);
+            PublishRetentionPolicy(retentionBootstrap.Policy);
+            ApplyRetentionPolicyToSettings(retentionBootstrap.Policy);
+            if (!retentionBootstrap.Policy.IsActive)
+            {
+                AppLog.Write("Automatic history cleanup is suspended until a retention policy is confirmed.");
+            }
+
+            _settingsPersistence = new SettingsPersistenceState(_settings.Language, _settings);
+            InitializeRetentionSettingsSaver();
+            InitializeMissingSettingsFile(settingsLoad.FileState);
+
             // A crash between writing a PNG and inserting its row leaves an unreferenced file
             // that nothing else collects; clear those out now that the history is known.
             try
             {
-                var referenced = await _repository.GetImagePathsAsync();
-                var swept = ImageStore.SweepOrphans(AppPaths.ImagesDirectory, referenced);
-                // Undo-deleted images wait in images/trash for a short window (A6); clear the ones
-                // nobody restored, e.g. after a crash during that window.
-                ImageStore.SweepTrash(AppPaths.ImagesDirectory, TimeSpan.FromHours(1));
+                var images = ImageReleaseCoordinator.For(_repository);
+                var swept = await images.SweepOrphansAsync(AppPaths.ImagesDirectory);
+                // Cleanup shares capture's gate and protects every live undo lease.
+                await images.SweepTrashAsync(AppPaths.ImagesDirectory, TimeSpan.FromHours(1));
                 if (swept > 0)
                 {
                     AppLog.Write($"已清理 {swept} 个无引用的图片文件");
@@ -134,7 +165,8 @@ public partial class App : Application
                 AppLog.Error("Sweep orphan images", ex);
             }
 
-            _monitor = new ClipboardMonitor(_repository, () => _settings, OnClipCaptured);
+            _monitor = new ClipboardMonitor(_repository, () => _settings, OnClipCaptured,
+                retentionPolicy: () => Volatile.Read(ref _retentionPolicy));
             _pasteService = new PasteService(_monitor);
             _startup = new StartupService();
 
@@ -145,9 +177,10 @@ public partial class App : Application
                 ShowSettings,
                 NotePanelGeometry,
                 holdOpenOnStart);
+            _mainWindow.ViewModel.HistoryChanged += (_, _) => _settingsWindow?.RefreshHistoryCountInBackground();
 
             _tray = new TrayService(
-                () => ShowPanel("tray"),
+                origin => ShowPanel("tray", origin),
                 ShowSettings,
                 () => _ = CheckForUpdatesAsync(manual: true),
                 ClearAllHistory,
@@ -159,24 +192,36 @@ public partial class App : Application
 
             // G-02: a show signal can arrive while the repository init is still awaiting, before
             // the window exists; it used to vanish silently. Consume it now instead.
-            if (_pendingShow)
+            if (_pendingShow is { } pendingOrigin)
             {
-                _pendingShow = false;
-                ShowPanel("deferred-signal");
+                _pendingShow = null;
+                ShowPanel("deferred-signal", pendingOrigin);
             }
 
             if (_pendingCompact)
             {
                 _pendingCompact = false;
-                ShowCompact("deferred-signal");
+                var compactOrigin = _pendingCompactOrigin;
+                _pendingCompactOrigin = null;
+                ShowCompact("deferred-signal", compactOrigin);
             }
 
-            // Surface a settings file we could not read; otherwise the user silently loses
-            // every preference on the next save and never learns why.
+            // Surface a settings file we could not read; saves remain blocked until a successful
+            // reload so an in-memory fallback cannot overwrite the user's existing preferences.
             if (_settingsStore.LastLoadWarning is { } warning)
             {
-                AppLog.Write(warning);
-                _tray.ShowBalloon("设置未能加载", warning);
+                var text = warning.Kind switch
+                {
+                    SettingsLoadWarningKind.Corrupt => L.Format("Startup.SettingsCorrupt",
+                        warning.BackupPath ?? L.Get("Common.Unknown"), warning.Details ?? string.Empty),
+                    SettingsLoadWarningKind.Unreadable => L.Format("Startup.SettingsUnreadable",
+                        warning.Details ?? string.Empty),
+                    SettingsLoadWarningKind.LegacyPanelPinMigrated => L.Get("Startup.PinMigrationMessage"),
+                    _ => warning.Details ?? L.Get("Common.UnknownError"),
+                };
+                AppLog.Write(text);
+                _tray.ShowBalloon(L.Get(warning.Kind == SettingsLoadWarningKind.LegacyPanelPinMigrated
+                    ? "Startup.PinMigration" : "Startup.SettingsLoadFailed"), text);
             }
 
             // A --data-dir / portable.marker directory we could not use fell back to the default;
@@ -184,7 +229,7 @@ public partial class App : Application
             if (AppPaths.InitializationWarning is { } dataWarning)
             {
                 AppLog.Write(dataWarning);
-                _tray.ShowBalloon("数据目录不可用", dataWarning);
+                _tray.ShowBalloon(L.Get("Startup.DataUnavailable"), dataWarning);
             }
 
             _hotkey = new HotkeyService();
@@ -224,7 +269,7 @@ public partial class App : Application
             if (compactOnStart)
             {
                 _ = Dispatcher.BeginInvoke(
-                    new Action(() => ShowCompact("startup")),
+                    new Action(() => ShowCompact("startup", compactStartupOrigin)),
                     DispatcherPriority.ApplicationIdle);
             }
 
@@ -240,9 +285,9 @@ public partial class App : Application
             AppLog.Error("Startup", ex);
             FluentMessageWindow.Notify(
                 null,
-                "ClipBar 启动失败：\n" + ex.Message,
+                L.Format("Startup.FailedMessage", ex.Message),
                 Wpf.Ui.Controls.SymbolRegular.ErrorCircle24,
-                "启动失败");
+                L.Get("Startup.Failed"));
             Shutdown();
         }
     }
@@ -252,15 +297,171 @@ public partial class App : Application
     {
         try
         {
-            _settingsStore.Save(_settings);
+            _settingsPersistence.Persist(_settings, SaveMergedSettings,
+                () => _settingsWindow?.RefreshLanguageRestartNotice());
             return true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
             AppLog.Error("Save settings", ex);
-            _tray?.ShowBalloon("设置未能保存", "无法写入设置文件：" + ex.Message);
+            _tray?.ShowBalloon(L.Get("Startup.SettingsSaveFailed"), L.Format("Startup.SettingsWriteFailed", ex.Message));
             return false;
         }
+    }
+
+    private void SaveMergedSettings(AppSettings settings)
+    {
+        var policy = Volatile.Read(ref _retentionPolicy)
+            ?? throw new InvalidOperationException("The retention policy has not been initialized.");
+        var baseline = _settingsPersistence.LastSavedSettings;
+        _settingsStore.SaveMerged(baseline, settings, policy.StoreIdentity, policy.ToMirrorPolicy);
+    }
+
+    private void PublishRetentionPolicy(RetentionPolicySnapshotV1 policy)
+        => Volatile.Write(ref _retentionPolicy, policy);
+
+    private void SuspendRetentionPolicy()
+    {
+        if (Volatile.Read(ref _retentionPolicy) is { } policy)
+            PublishRetentionPolicy(policy with { IsActive = false });
+    }
+
+    private void ApplyRetentionPolicyToSettings(RetentionPolicySnapshotV1 policy)
+    {
+        if (!policy.IsActive) return;
+        _settings.MaxItems = policy.LastFiniteLimit;
+        _settings.UnlimitedHistory = policy.Unlimited;
+    }
+
+    private void InitializeRetentionSettingsSaver()
+    {
+        var store = new RetentionCommitGateStoreV1(
+            _repository,
+            _repository,
+            ImageReleaseCoordinator.For(_repository),
+            PublishRetentionPolicy,
+            SuspendRetentionPolicy,
+            exception => AppLog.Error("Cleanup after retention settings commit", exception));
+        _retentionSettingsSaver = new RetentionSettingsSaveCoordinatorV1(
+            store,
+            ValidateRetentionSettings,
+            ConfirmRetentionChangeAsync,
+            ApplyOtherSettingsAsync,
+            MirrorRetentionSettingsAsync,
+            RefreshAfterRetentionSettingsSaveAsync,
+            TimeSpan.FromSeconds(3));
+    }
+
+    private void InitializeMissingSettingsFile(SettingsFileState loadedFileState)
+    {
+        if (loadedFileState != SettingsFileState.Missing
+            || _settingsStore.LastLoadWarning?.Kind == SettingsLoadWarningKind.Unreadable
+            || File.Exists(AppPaths.SettingsPath))
+        {
+            return;
+        }
+
+        try
+        {
+            _settingsPersistence.Persist(_settings, _settingsStore.Save,
+                () => _settingsWindow?.RefreshLanguageRestartNotice());
+            if (Volatile.Read(ref _retentionPolicy) is { IsActive: true } policy
+                && policy.ToMirrorPolicy() is { } mirror)
+            {
+                _settingsPersistence.Persist(_settings, settings =>
+                {
+                    var baseline = _settingsPersistence.LastSavedSettings;
+                    _settingsStore.SaveMerged(baseline, settings, policy.StoreIdentity, () => mirror);
+                }, () => _settingsWindow?.RefreshLanguageRestartNotice());
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            AppLog.Error("Initialize settings file", exception);
+        }
+    }
+
+    private string? ValidateRetentionSettings(AppSettings candidate)
+    {
+        candidate.Normalize();
+        if (_settingsStore.LastLoadWarning?.Kind == SettingsLoadWarningKind.Unreadable
+            || !File.Exists(AppPaths.SettingsPath))
+        {
+            return L.Get("Settings.RetentionSettingsUnavailable");
+        }
+
+        return null;
+    }
+
+    private Task<bool> ConfirmRetentionChangeAsync(RetentionPreviewV1 preview, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var message = BuildRetentionConfirmationMessage(preview);
+
+        Window? owner = _settingsWindow is { IsVisible: true }
+            ? _settingsWindow
+            : _mainWindow is { IsVisible: true } ? _mainWindow : null;
+        var primary = preview.DeleteCount > 0
+            ? L.Get("Settings.RetentionDeleteButton")
+            : L.Get("Settings.RetentionConfirmPolicyButton");
+        return Task.FromResult(FluentMessageWindow.Confirm(owner, message, primary,
+            L.Get("Settings.RetentionReturnButton")));
+    }
+
+    internal static string BuildRetentionConfirmationMessage(RetentionPreviewV1 preview)
+    {
+        var hasZeroLimitFutureCaptures = preview.Requirements
+            .HasFlag(RetentionConfirmationRequirementV1.ZeroRetentionFutureCaptures);
+        if (preview.DeleteCount == 0 && hasZeroLimitFutureCaptures)
+            return L.Get("Settings.RetentionZeroConfirmQuestion");
+
+        var message = L.Format("Settings.RetentionConfirmQuestion",
+            preview.Counts.Total, preview.Counts.Eligible, preview.DeleteCount);
+        if (hasZeroLimitFutureCaptures)
+        {
+            message += Environment.NewLine + Environment.NewLine
+                + L.Get("Settings.RetentionZeroFutureWarning");
+        }
+        return message;
+    }
+
+    private Task ApplyOtherSettingsAsync(AppSettings candidate)
+    {
+        var result = ApplySettings(candidate, persistSettings: static () => true);
+        if (result.Exception is { } exception)
+            AppLog.Error("Apply settings side effects", exception);
+        if (!result.Success)
+            throw new InvalidOperationException(result.Message, result.Exception);
+        return Task.CompletedTask;
+    }
+
+    private Task MirrorRetentionSettingsAsync(RetentionCommitReceiptV1 receipt, AppSettings settings)
+    {
+        var policy = Volatile.Read(ref _retentionPolicy)
+            ?? throw new InvalidOperationException("The retention policy has not been initialized.");
+        if (!policy.IsActive
+            || !string.Equals(policy.StoreIdentity, receipt.StateVersion.StoreIdentity, StringComparison.Ordinal)
+            || policy.PolicyVersion < receipt.StateVersion.PolicyVersion
+            || policy.Unlimited != settings.UnlimitedHistory
+            || policy.LastFiniteLimit != settings.MaxItems)
+        {
+            throw new InvalidDataException("The SQLite retention policy no longer matches the saved settings draft.");
+        }
+
+        _settingsPersistence.Persist(settings, persisted =>
+        {
+            var baseline = _settingsPersistence.LastSavedSettings;
+            _settingsStore.SaveMerged(baseline, persisted, policy.StoreIdentity, policy.ToMirrorPolicy);
+        }, () => _settingsWindow?.RefreshLanguageRestartNotice());
+        return Task.CompletedTask;
+    }
+
+    private Task RefreshAfterRetentionSettingsSaveAsync()
+    {
+        _settingsWindow?.RefreshHistoryCountInBackground();
+        if (_mainWindow is { IsClosed: false } panel)
+            panel.ViewModel.RefreshInBackground();
+        return Task.CompletedTask;
     }
 
     /// <summary>
@@ -285,7 +486,7 @@ public partial class App : Application
         catch (Exception ex)
         {
             AppLog.Error("Check updates", ex);
-            result = new UpdateCheckResult(UpdateCheckStatus.Failed, "未知", Error: ex.Message);
+            result = new UpdateCheckResult(UpdateCheckStatus.Failed, L.Get("Common.Unknown"), Error: ex.Message);
         }
         finally
         {
@@ -303,30 +504,29 @@ public partial class App : Application
             case UpdateCheckStatus.UpToDate when manual:
                 FluentMessageWindow.Notify(
                     _mainWindow,
-                    $"当前已是最新版本 {result.CurrentVersion}。",
+                    L.Format("Update.UpToDate", result.CurrentVersion),
                     Wpf.Ui.Controls.SymbolRegular.Checkmark24,
-                    "检查更新");
+                    L.Get("Tray.Updates"));
                 break;
 
             case UpdateCheckStatus.Failed when manual:
                 FluentMessageWindow.Notify(
                     _mainWindow,
-                    "检查更新失败：" + (result.Error ?? "未知错误") +
-                    "\n可以稍后重试，或直接打开 GitHub Releases 手动下载。",
+                    L.Format("Update.CheckFailed", result.Error ?? L.Get("Common.UnknownError")),
                     Wpf.Ui.Controls.SymbolRegular.Warning24,
-                    "检查更新");
+                    L.Get("Tray.Updates"));
                 break;
 
             case UpdateCheckStatus.UpdateAvailable:
-                var message = $"发现新版本 {result.LatestVersion}（当前 {result.CurrentVersion}）。";
+                var message = L.Format("Update.AvailableMessage", result.LatestVersion ?? L.Get("Common.Unknown"), result.CurrentVersion);
                 if (manual)
                 {
                     _announcedUpdate = true;
                     if (FluentMessageWindow.Confirm(
                             _mainWindow,
-                            message + "\n是否打开下载页面？",
-                            "打开下载页",
-                            "稍后"))
+                            message + L.Get("Update.OpenQuestion"),
+                            L.Get("Update.OpenDownload"),
+                            L.Get("Update.Later")))
                     {
                         OpenUpdatePage(result);
                     }
@@ -337,9 +537,9 @@ public partial class App : Application
                     FluentMessageWindow.Toast(
                         message,
                         Wpf.Ui.Controls.SymbolRegular.Info24,
-                        "有可用更新",
+                        L.Get("Update.Available"),
                         TimeSpan.FromSeconds(12),
-                        "查看更新",
+                        L.Get("Update.View"),
                         () => OpenUpdatePage(result));
                 }
                 break;
@@ -355,9 +555,9 @@ public partial class App : Application
         {
             FluentMessageWindow.Notify(
                 _mainWindow,
-                "没有可用的下载地址，请打开 GitHub Releases 手动下载。",
+                L.Get("Update.NoDownload"),
                 Wpf.Ui.Controls.SymbolRegular.Warning24,
-                "检查更新");
+                L.Get("Tray.Updates"));
             return;
         }
 
@@ -370,9 +570,9 @@ public partial class App : Application
             AppLog.Error("Open update page", ex);
             FluentMessageWindow.Notify(
                 _mainWindow,
-                "无法打开下载页面：" + ex.Message,
+                L.Format("Update.OpenFailed", ex.Message),
                 Wpf.Ui.Controls.SymbolRegular.Warning24,
-                "检查更新");
+                L.Get("Tray.Updates"));
         }
     }
 
@@ -390,11 +590,11 @@ public partial class App : Application
         {
             _settings.Hotkey = fallback;
             TrySaveSettings();
-            _tray?.ShowBalloon("快捷键已被占用", $"已改用 {fallback}");
+            _tray?.ShowBalloon(L.Get("Hotkey.OccupiedHeading"), L.Format("Hotkey.Fallback", fallback));
             return;
         }
 
-        _tray?.ShowBalloon("快捷键注册失败", error + " 可以从托盘菜单打开面板。");
+        _tray?.ShowBalloon(L.Get("Hotkey.FailedHeading"), error + L.Get("Hotkey.TrayHint"));
     }
 
     private void StartShowListener()
@@ -417,7 +617,13 @@ public partial class App : Application
         {
             _compactListener = new ShowSignalListener(
                 _compactEvent,
-                () => Dispatcher.BeginInvoke(new Action(() => ShowCompact("signal"))),
+                () =>
+                {
+                    // A named event transports intent only. Evidence is observed locally, not
+                    // supplied/authenticated by the process that signaled it.
+                    var origin = NativePasteEnvironment.SnapshotForeground();
+                    Dispatcher.BeginInvoke(new Action(() => ShowCompact("signal", origin)));
+                },
                 AppLog.Error);
         }
     }
@@ -427,29 +633,32 @@ public partial class App : Application
     /// closed. Reached from <c>--compact</c> and the named event; the floating bar's
     /// hover-expand builds the same window directly in the coordinator.
     /// </summary>
-    private void ShowCompact(string reason)
+    private void ShowCompact(string reason, PasteWindowSnapshot? requestOrigin = null)
     {
+        var origin = requestOrigin ?? NativePasteEnvironment.SnapshotForeground();
+        _settingsReveal.Invalidate();
         if (_repository is null || _pasteService is null)
         {
             _pendingCompact = true;
+            _pendingCompactOrigin = origin;
             AppLog.Write($"Show compact ({reason}) deferred: services not ready");
-            return;
-        }
-
-        if (_compactWindow is { IsVisible: true } open)
-        {
-            open.Activate();
             return;
         }
 
         try
         {
-            _settingsWindow?.Hide();
-            _mainWindow?.Hide();
-            var window = new CompactPanelWindow(_repository, _pasteService, () => _settings);
-            window.Closed += (_, _) => CompactWindowLifetime.ClearIfCurrent(ref _compactWindow, window);
-            _compactWindow = window;
-            _ = window.ShowAtCursorAsync();
+            var window = _compactWindow;
+            if (window is null)
+            {
+                window = new CompactPanelWindow(_repository, _pasteService, () => _settings);
+                window.Closed += (_, _) => CompactWindowLifetime.ClearIfCurrent(ref _compactWindow, window);
+                _compactWindow = window;
+            }
+            _ = window.ShowAtCursorAsync(origin, beforeReveal: () =>
+            {
+                _settingsWindow?.Hide();
+                _mainWindow?.Hide();
+            });
         }
         catch (Exception ex)
         {
@@ -457,15 +666,18 @@ public partial class App : Application
         }
     }
 
-    private bool _pendingShow;
+    private PasteWindowSnapshot? _pendingShow;
     private bool _pendingCompact;
+    private PasteWindowSnapshot? _pendingCompactOrigin;
 
     /// <summary>Open-path tagged logging + deferred shows when the window is not ready yet (G-01/G-02).</summary>
-    private void ShowPanel(string reason)
+    private void ShowPanel(string reason, PasteWindowSnapshot? requestOrigin = null)
     {
+        _settingsReveal.Invalidate();
+        var origin = requestOrigin ?? NativePasteEnvironment.SnapshotForeground();
         if (_mainWindow is not { } window || window.IsClosed)
         {
-            _pendingShow = true;
+            _pendingShow = origin;
             AppLog.Write($"Show panel ({reason}) deferred: window not ready");
             return;
         }
@@ -476,8 +688,9 @@ public partial class App : Application
             // is still open and the edits are lost on the next open (G-11).
             AppLog.Write("Panel shown while the settings window has unapplied edits; window hidden");
         }
-        _settingsWindow?.Hide();
-        window.ShowPanel(reason);
+        // The tray supplies its pre-close origin. Do not take a fresh target after hiding
+        // settings or closing a tray menu; the panel proves this origin before revealing.
+        window.ShowPanel(reason, origin, beforeReveal: () => _settingsWindow?.Hide());
     }
 
     /// <summary>Starts the native floating bar once the panel window (and its HWND) exists.</summary>
@@ -570,8 +783,8 @@ public partial class App : Application
         _monitor.IsPaused = !_monitor.IsPaused;
         _tray.UpdateCaptureState(_monitor.IsPaused);
         _tray.ShowBalloon(
-            _monitor.IsPaused ? "已暂停捕获" : "已恢复捕获",
-            _monitor.IsPaused ? "期间复制的内容不会被记录。" : "新的复制内容会继续记录。");
+            L.Get(_monitor.IsPaused ? "Capture.Paused" : "Capture.Resumed"),
+            L.Get(_monitor.IsPaused ? "Capture.PausedMessage" : "Capture.ResumedMessage"));
         AppLog.Write(_monitor.IsPaused ? "Capture paused from tray" : "Capture resumed from tray");
     }
 
@@ -579,6 +792,7 @@ public partial class App : Application
     {
         Dispatcher.BeginInvoke(new Action(() =>
         {
+            _settingsWindow?.RefreshHistoryCountInBackground();
             // Refresh even while the panel is hidden: the cache must be warm so the next open
             // shows the captured clip immediately instead of catching up on screen.
             if (_mainWindow is { IsClosed: false } panel)
@@ -592,6 +806,10 @@ public partial class App : Application
 
     private void ShowSettings()
     {
+        var panel = _mainWindow;
+        var generation = panel?.PanelSessionGeneration ?? 0;
+        panel?.CancelPendingPanelOperations();
+        _settingsWindow?.RefreshLanguageRestartNotice();
         if (_settingsWindow is { IsVisible: true })
         {
             _settingsWindow.Activate();
@@ -610,20 +828,26 @@ public partial class App : Application
             // Reveal the settings window first, then hide the panel underneath: the settings
             // window covers the panel area, so hiding afterwards can never expose the desktop
             // (hiding first left a one-frame gap while the new window was still cloaked).
-            FlashFreeShow.Prepare(parked, () =>
-            {
-                parked.Activate();
-                _mainWindow?.HidePanel();
-            });
+            var ticket = _settingsReveal.Begin();
+            FlashFreeShow.Prepare(parked, () => _settingsReveal.TryComplete(
+                ticket,
+                () => ReferenceEquals(_settingsWindow, parked) && parked.IsVisible
+                    && ReferenceEquals(_mainWindow, panel)
+                    && (panel is null || panel.PanelSessionGeneration == generation),
+                () => parked.Activate(),
+                () => panel?.HidePanel(generation)));
             parked.Show();
             return;
         }
 
         var created = new SettingsWindow(
             () => _settings,
-            SaveSettings,
+            SaveSettingsAsync,
             ClearAllHistory,
-            OpenDataFolder);
+            OpenDataFolder,
+            manageFavorites: () => _mainWindow?.OpenCollectionManager(_settingsWindow),
+            persistedLanguage: () => _settingsPersistence.LastSavedLanguage,
+            readHistoryCounts: token => _repository.GetRetentionCountsAsync(token));
 
         // Only the current window may clear the field: a hidden predecessor closed here used to
         // null out the reference to its replacement (G-11).
@@ -631,6 +855,7 @@ public partial class App : Application
         {
             if (ReferenceEquals(_settingsWindow, created))
             {
+                _settingsReveal.Invalidate();
                 _settingsWindow = null;
             }
         };
@@ -638,24 +863,76 @@ public partial class App : Application
         // Hide the panel in the same frame the settings window becomes visible: hiding it when
         // settings merely activates leaves a desktop gap while the new window is still cloaked.
         _mainWindow?.CenterOverPanel(created);
-        FlashFreeShow.Prepare(created, () =>
-        {
-            created.Activate();
-            _mainWindow?.HidePanel();
-        });
+        var createdTicket = _settingsReveal.Begin();
+        FlashFreeShow.Prepare(created, () => _settingsReveal.TryComplete(
+            createdTicket,
+            () => ReferenceEquals(_settingsWindow, created) && created.IsVisible
+                && ReferenceEquals(_mainWindow, panel)
+                && (panel is null || panel.PanelSessionGeneration == generation),
+            () => created.Activate(),
+            () => panel?.HidePanel(generation)));
         created.Show();
     }
 
-    private (bool Success, string Message) SaveSettings(AppSettings candidate)
+    private async Task<(bool Success, string Message)> SaveSettingsAsync(AppSettings candidate)
+    {
+        candidate.Normalize();
+        RetentionSettingsSaveRequestV1 request;
+        if (_pendingRetentionSettingsSave is { } pending)
+        {
+            if (!pending.Settings.ContentEquals(candidate))
+                return (false, L.Get("Settings.RetentionDraftConflict"));
+            request = pending;
+        }
+        else
+        {
+            request = new RetentionSettingsSaveRequestV1(
+                new RetentionOperationIdV1(Guid.NewGuid()),
+                candidate.Clone(),
+                RetentionDraftV1.Create(candidate.UnlimitedHistory, candidate.MaxItems));
+            _pendingRetentionSettingsSave = request;
+        }
+
+        var result = await _retentionSettingsSaver.SaveAsync(request);
+        if (result.Status == RetentionSaveStatusV1.Succeeded)
+        {
+            _pendingRetentionSettingsSave = null;
+            return (true, string.Empty);
+        }
+
+        if (result.Status == RetentionSaveStatusV1.NotCommitted)
+        {
+            _pendingRetentionSettingsSave = null;
+            return (false, result.Error is null
+                ? L.Get("Settings.RetentionCancelled")
+                : L.Format("Settings.RetentionNotCommitted", result.Error));
+        }
+
+        if (result.Status == RetentionSaveStatusV1.Unknown)
+            return (false, L.Format("Settings.RetentionRecoveryPending", result.Error ?? L.Get("Common.UnknownError")));
+
+        if (result.Status == RetentionSaveStatusV1.DraftConflict)
+            return (false, L.Get("Settings.RetentionDraftConflict"));
+
+        return (false, L.Format("Settings.RetentionPartialFailure", result.Error ?? L.Get("Common.UnknownError")));
+    }
+
+    private SettingsSaveResult ApplySettings(AppSettings candidate, Func<bool> persistSettings)
     {
         var result = new SettingsSaveCoordinator().Save(
             candidate,
+            currentStartupEnabled: _settings.StartWithWindows,
             registerHotkey: hotkey =>
             {
                 var registered = _hotkey.Register(hotkey, out var error);
                 return (registered, error);
             },
-            makeLive: settings => _settings = settings,
+            makeLive: settings =>
+            {
+                var pasteOnClickChanged = _settings.PasteOnClick != settings.PasteOnClick;
+                _settings = settings;
+                if (pasteOnClickChanged) _mainWindow?.RefreshPanelActivationStyle();
+            },
             applyTheme: settings => ThemeService.Apply(settings.Theme),
             applyStartupEntry: settings =>
             {
@@ -694,14 +971,8 @@ public partial class App : Application
                     StopFloatingBar();
                 }
             },
-            persistSettings: TrySaveSettings);
-
-        if (result.Exception is { } exception)
-        {
-            AppLog.Error("Apply settings side effects", exception);
-        }
-
-        return (result.Success, result.Message);
+            persistSettings: persistSettings);
+        return result;
     }
 
     /// <summary>
@@ -718,59 +989,73 @@ public partial class App : Application
             ? _settingsWindow
             : _mainWindow is { IsVisible: true } ? _mainWindow : null;
 
-        if (!FluentMessageWindow.Confirm(
+        if (!FluentMessageWindow.ConfirmClearHistory(
                 owner,
-                "清空全部剪贴板历史？固定项也会被删除。",
-                primary: "清空",
-                secondary: "取消"))
+                L.Get("Data.ClearQuestion"),
+                primary: L.Get("Data.Clear"),
+                secondary: L.Get("Common.Cancel")))
         {
             return;
         }
 
         try
         {
-            if (_mainWindow is { } panel)
-            {
-                // The view model clears its pending undo only after SQLite commits. On failure
-                // both the row-level undo and its image remain available for retry.
-                await panel.ViewModel.ClearAllAsync();
-            }
-            else
-            {
-                await ImageReferenceMutationGate.Semaphore.WaitAsync();
-                try
-                {
-                    var images = await _repository.ClearAsync(includePinned: true);
-                    foreach (var image in images)
-                    {
-                        ImageStore.TryDelete(image);
-                    }
-                }
-                finally
-                {
-                    ImageReferenceMutationGate.Semaphore.Release();
-                }
-            }
+            await ClearConfirmedHistoryAsync(ClearHistoryCoreAsync,
+                () => _settingsWindow is { IsVisible: true } settings ? settings : null,
+                (title, text) => _tray?.ShowBalloon(title, text), AppLog.Error);
         }
-        catch (Exception ex)
+        finally { _settingsWindow?.RefreshHistoryCountInBackground(); }
+    }
+
+    private async Task ClearHistoryCoreAsync()
+    {
+        if (_mainWindow is { } panel)
         {
-            AppLog.Error("Clear all history", ex);
-            _tray?.ShowBalloon("清空失败", "剪贴板历史未能清空，请检查数据目录后重试。");
+            // The view model clears its pending undo only after SQLite commits. On failure
+            // both the row-level undo and its image remain available for retry.
+            await panel.ViewModel.ClearAllAsync();
+        }
+        else
+        {
+            IReadOnlyList<string> images;
+            await ImageReferenceMutationGate.Semaphore.WaitAsync();
+            try { images = await _repository.ClearAsync(includePinned: true); }
+            finally { ImageReferenceMutationGate.Semaphore.Release(); }
+            await ImageReleaseCoordinator.For(_repository).ReleaseUnreferencedAsync(images);
         }
     }
 
-    private static void OpenDataFolder()
+    internal static async Task ClearConfirmedHistoryAsync(Func<Task> clear, Func<SettingsWindow?> visibleSettings,
+        Action<string, string> showBalloon, Action<string, Exception> logError)
     {
-        try
-        {
-            Process.Start(new ProcessStartInfo("explorer.exe", AppPaths.DataDirectory)
-            {
-                UseShellExecute = true,
-            });
-        }
+        const string errorKey = "Data.ClearFailedMessage";
+        // Retire only the previous attempt's error, before an await can change the owner.
+        visibleSettings()?.DismissDataError(errorKey);
+        try { await clear(); }
         catch (Exception ex)
         {
-            AppLog.Error("Open data folder", ex);
+            logError("Clear all history", ex);
+            // The original owner may have been parked or closed while the repository was busy.
+            if (visibleSettings() is { } settings) settings.ShowDataError(errorKey);
+            else showBalloon(L.Get("Data.ClearFailed"), L.Get(errorKey));
+        }
+    }
+
+    private void OpenDataFolder() => TryOpenDataFolder(_settingsWindow, () =>
+        Process.Start(new ProcessStartInfo("explorer.exe", AppPaths.DataDirectory)
+        {
+            UseShellExecute = true,
+        }), AppLog.Error);
+
+    internal static void TryOpenDataFolder(SettingsWindow? owner, Action launch, Action<string, Exception> logError)
+    {
+        const string errorKey = "Data.OpenFolderFailedMessage";
+        owner?.DismissDataError(errorKey);
+        try { launch(); }
+        catch (Exception ex)
+        {
+            logError("Open data folder", ex);
+            owner?.ShowDataError(errorKey);
         }
     }
 
@@ -798,6 +1083,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _settingsReveal.Invalidate();
         _tray?.Dispose();
         _monitor?.Dispose();
         _hotkey?.Dispose();

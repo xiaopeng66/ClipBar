@@ -1,3 +1,4 @@
+using ClipBar.App.Localization;
 using ClipBar.Core.Models;
 
 namespace ClipBar.App.Services;
@@ -9,6 +10,7 @@ internal sealed class SettingsSaveCoordinator
 {
     public SettingsSaveResult Save(
         AppSettings candidate,
+        bool currentStartupEnabled,
         Func<string, (bool Registered, string Error)> registerHotkey,
         Action<AppSettings> makeLive,
         Action<AppSettings> applyTheme,
@@ -26,16 +28,30 @@ internal sealed class SettingsSaveCoordinator
             return new SettingsSaveResult(false, hotkeyError);
         }
 
-        makeLive(candidate);
+        var startupChanged = candidate.StartWithWindows != currentStartupEnabled;
+        var liveSettings = startupChanged
+            ? candidate.Clone()
+            : candidate;
+        if (startupChanged)
+        {
+            liveSettings.StartWithWindows = currentStartupEnabled;
+        }
+
+        makeLive(liveSettings);
 
         try
         {
             applyTheme(candidate);
-            if (!applyStartupEntry(candidate))
+            if (startupChanged)
             {
-                return new SettingsSaveResult(
-                    false,
-                    "无法更新 Windows 启动项；部分设置可能已在本次运行中生效，但未写入设置文件，重启后可能恢复为修改前的值。");
+                if (!applyStartupEntry(candidate))
+                {
+                    return new SettingsSaveResult(
+                        false,
+                        L.Get("Settings.StartupPartial"));
+                }
+
+                liveSettings.StartWithWindows = candidate.StartWithWindows;
             }
 
             updateHotkey(candidate);
@@ -46,15 +62,39 @@ internal sealed class SettingsSaveCoordinator
         {
             return new SettingsSaveResult(
                 false,
-                "部分设置可能已在本次运行中生效；应用过程中出错，设置未写入文件：" + ex.Message + "（重启后可能恢复为修改前的值。）",
+                L.Format("Settings.ApplyPartial", ex.Message),
                 ex);
         }
 
         if (!persistSettings())
         {
-            return new SettingsSaveResult(false, "设置已应用，但无法写入设置文件，重启后会丢失。");
+            return new SettingsSaveResult(false, L.Get("Settings.SaveFailed"));
         }
 
         return new SettingsSaveResult(true, string.Empty);
+    }
+}
+
+/// <summary>Successful persistence is distinct from settings that were only made live.</summary>
+internal sealed class SettingsPersistenceState
+{
+    internal SettingsPersistenceState(string loadedLanguage, AppSettings? lastSavedSettings = null)
+    {
+        LastSavedLanguage = AppSettings.CanonicalLanguage(loadedLanguage);
+        LastSavedSettings = (lastSavedSettings ?? new AppSettings { Language = loadedLanguage }).Clone();
+    }
+
+    internal string LastSavedLanguage { get; private set; }
+
+    internal AppSettings LastSavedSettings { get; private set; }
+
+    internal void Persist(AppSettings settings, Action<AppSettings> save, Action? onPersisted = null)
+    {
+        var persisted = settings.Clone();
+        var language = AppSettings.CanonicalLanguage(persisted.Language);
+        save(persisted);
+        LastSavedLanguage = language;
+        LastSavedSettings = persisted;
+        onPersisted?.Invoke();
     }
 }

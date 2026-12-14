@@ -121,9 +121,12 @@ internal static class RawInputInterop
     /// <summary>
     /// Decodes a WM_INPUT mouse message. Returns false for non-mouse input or a malformed packet.
     /// </summary>
-    public static bool TryReadMouse(IntPtr lParam, out ushort buttonFlags)
+    internal readonly record struct MousePacket(
+        ushort Flags, ushort ButtonFlags, int LastX, int LastY, IntPtr Device);
+
+    public static bool TryReadMouse(IntPtr lParam, out MousePacket packet)
     {
-        buttonFlags = 0;
+        packet = default;
 
         var headerSize = (uint)Marshal.SizeOf<RawInputHeader>();
         uint size = 0;
@@ -137,25 +140,25 @@ internal static class RawInputInterop
         try
         {
             var read = GetRawInputData(lParam, RidInput, buffer, ref size, headerSize);
-            if (read == uint.MaxValue || read < headerSize)
-            {
-                return false;
-            }
-
-            var header = Marshal.PtrToStructure<RawInputHeader>(buffer);
-            if (header.Type != RawInputTypeMouse)
-            {
-                return false;
-            }
-
-            var mouse = Marshal.PtrToStructure<RawMouse>(IntPtr.Add(buffer, (int)headerSize));
-            buttonFlags = mouse.ButtonFlags;
-            return true;
+            return read != uint.MaxValue && TryDecodeMouse(buffer, read, out packet);
         }
         finally
         {
             Marshal.FreeHGlobal(buffer);
         }
+    }
+
+    internal static bool TryDecodeMouse(IntPtr buffer, uint size, out MousePacket packet)
+    {
+        packet = default;
+        var headerSize = Marshal.SizeOf<RawInputHeader>();
+        var minimumSize = headerSize + Marshal.SizeOf<RawMouse>();
+        if (buffer == IntPtr.Zero || size < minimumSize) return false;
+        var header = Marshal.PtrToStructure<RawInputHeader>(buffer);
+        if (header.Type != RawInputTypeMouse || header.Size < minimumSize || header.Size > size) return false;
+        var mouse = Marshal.PtrToStructure<RawMouse>(IntPtr.Add(buffer, headerSize));
+        packet = new MousePacket(mouse.Flags, mouse.ButtonFlags, mouse.LastX, mouse.LastY, header.Device);
+        return true;
     }
 
     public static bool IsLeftDown(ushort buttonFlags) => (buttonFlags & MouseLeftButtonDown) != 0;

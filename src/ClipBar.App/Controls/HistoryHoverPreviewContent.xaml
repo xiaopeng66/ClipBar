@@ -1,0 +1,154 @@
+<UserControl x:Class="ClipBar.App.Controls.HistoryHoverPreviewContent"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:services="clr-namespace:ClipBar.App.Services"
+             xmlns:loc="clr-namespace:ClipBar.App.Localization"
+             Focusable="False" IsTabStop="False" Cursor="Arrow"
+             KeyboardNavigation.TabNavigation="None"
+             FontFamily="{x:Static services:AppTypography.UiFontFamily}"
+             FontSize="{x:Static services:AppTypography.BodySize}"
+             FontWeight="{x:Static services:AppTypography.NormalWeight}"
+             UseLayoutRounding="True" SnapsToDevicePixels="True">
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/ClipBar;component/Themes/WindowChrome.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+            <!-- Auto first measures with neither side slot. Only an actual vertical overflow
+                 makes the ScrollViewer expose the right bar and its matching left spacer. -->
+            <Style x:Key="PreviewScrollViewer" TargetType="ScrollViewer">
+                <Setter Property="Focusable" Value="False" />
+                <Setter Property="IsTabStop" Value="False" />
+                <Setter Property="VerticalScrollBarVisibility" Value="Auto" />
+                <Setter Property="HorizontalScrollBarVisibility" Value="Disabled" />
+                <Setter Property="PanningMode" Value="VerticalOnly" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="ScrollViewer">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <Border Width="12" IsHitTestVisible="False"
+                                        Visibility="{TemplateBinding ComputedVerticalScrollBarVisibility}" />
+                                <ScrollContentPresenter x:Name="PART_ScrollContentPresenter" Grid.Column="1"
+                                                        ClipToBounds="True" CanContentScroll="{TemplateBinding CanContentScroll}"
+                                                        Content="{TemplateBinding Content}"
+                                                        ContentTemplate="{TemplateBinding ContentTemplate}" />
+                                <ScrollBar x:Name="PART_VerticalScrollBar" Grid.Column="2"
+                                           Style="{DynamicResource AppScrollBar}"
+                                           Minimum="0" Maximum="{TemplateBinding ScrollableHeight}"
+                                           Value="{Binding VerticalOffset, RelativeSource={RelativeSource TemplatedParent}, Mode=OneWay}"
+                                           ViewportSize="{TemplateBinding ViewportHeight}"
+                                           Visibility="{TemplateBinding ComputedVerticalScrollBarVisibility}" />
+                            </Grid>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+        </ResourceDictionary>
+    </UserControl.Resources>
+    <Grid>
+    <!-- The effect belongs only to the background sibling, never to text or images. Its
+         6-DIP extent is included in HistoryHoverPreview's outer placement frame. -->
+    <Border x:Name="PreviewShadow" Background="{DynamicResource PreviewSurfaceBrush}"
+            IsHitTestVisible="False" CornerRadius="{StaticResource AppWindowCornerRadius}">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="6" ShadowDepth="0" Opacity="0.32" Color="#101820" />
+        </Border.Effect>
+    </Border>
+    <Border x:Name="PreviewFrame" Background="{DynamicResource PreviewSurfaceBrush}"
+            BorderBrush="{DynamicResource PreviewBorderBrush}"
+            BorderThickness="1" CornerRadius="{StaticResource AppWindowCornerRadius}"
+            Padding="14" SnapsToDevicePixels="True">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <Grid Margin="0,0,0,10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel>
+                    <TextBlock x:Name="PreviewTitle" Text="{Binding Title}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+                               FontWeight="{x:Static services:AppTypography.SemiBoldWeight}"
+                               Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                    <TextBlock Text="{Binding Subtitle}" Margin="0,3,0,0"
+                               FontSize="{x:Static services:AppTypography.MetadataSize}"
+                               TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                    <TextBlock x:Name="TruncationNotice" Margin="0,6,0,0" TextWrapping="Wrap"
+                               FontSize="{x:Static services:AppTypography.MetadataSize}"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                </StackPanel>
+                <Button x:Name="ClosePreview" Grid.Column="1" Width="24" Height="24"
+                        Margin="6,0,0,0" VerticalAlignment="Top"
+                        Style="{StaticResource AppWindowCloseButton}"
+                        Focusable="False" IsTabStop="False" Click="ClosePreview_Click"
+                        AutomationProperties.Name="{loc:Text Key=Common.Close}"
+                        ToolTip="{loc:Text Key=Common.Close}">
+                    <TextBlock Text="&#x00D7;" FontSize="16" />
+                </Button>
+            </Grid>
+            <Grid x:Name="PreviewBody" Grid.Row="1" ClipToBounds="True">
+            <Image x:Name="FullImage" Visibility="Collapsed" Stretch="Uniform" StretchDirection="DownOnly"
+                   HorizontalAlignment="Center" VerticalAlignment="Center"
+                   AutomationProperties.Name="{Binding Title}" RenderOptions.BitmapScalingMode="HighQuality" />
+            <ScrollViewer x:Name="ContentScroll" Style="{DynamicResource PreviewScrollViewer}" CanContentScroll="False">
+                <TextBlock x:Name="FullText" TextWrapping="Wrap" TextTrimming="None"
+                           Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+            </ScrollViewer>
+            <ListBox x:Name="LargeText" Visibility="Collapsed" Focusable="False" IsTabStop="False"
+                     Background="Transparent" BorderThickness="0" Padding="0" ContextMenu="{x:Null}"
+                     ScrollViewer.CanContentScroll="True" ScrollViewer.VerticalScrollBarVisibility="Auto"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"
+                     VirtualizingPanel.ScrollUnit="Pixel" VirtualizingPanel.CacheLength="0">
+                <ListBox.Template>
+                    <ControlTemplate TargetType="ListBox">
+                        <ScrollViewer Style="{DynamicResource PreviewScrollViewer}" CanContentScroll="True">
+                            <ItemsPresenter />
+                        </ScrollViewer>
+                    </ControlTemplate>
+                </ListBox.Template>
+                <ListBox.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <VirtualizingStackPanel />
+                    </ItemsPanelTemplate>
+                </ListBox.ItemsPanel>
+                <ListBox.ItemContainerStyle>
+                    <Style TargetType="ListBoxItem">
+                        <Setter Property="Focusable" Value="False" />
+                        <Setter Property="IsTabStop" Value="False" />
+                        <Setter Property="IsHitTestVisible" Value="False" />
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ListBoxItem">
+                                    <ContentPresenter />
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </ListBox.ItemContainerStyle>
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <TextBlock Text="{Binding Text}" TextWrapping="Wrap" TextTrimming="None" MinHeight="18"
+                                   Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+            <!-- Status shares the body slot; a successful asynchronous decode does not move
+                 the image viewport or change the physical decode budget. -->
+            <TextBlock x:Name="PreviewStatus" Visibility="Collapsed" VerticalAlignment="Top"
+                       Margin="0,6,0,12" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"
+                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+            </Grid>
+        </Grid>
+    </Border>
+    </Grid>
+</UserControl>

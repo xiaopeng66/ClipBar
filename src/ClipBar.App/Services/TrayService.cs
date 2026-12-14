@@ -1,4 +1,5 @@
-﻿using System.Windows;
+﻿using ClipBar.App.Localization;
+using System.Windows;
 using ClipBar.App.Platform;
 using Hardcodet.Wpf.TaskbarNotification;
 
@@ -6,11 +7,11 @@ namespace ClipBar.App.Services;
 
 public sealed class TrayService : IDisposable
 {
-    private const string DefaultTooltip = "ClipBar · 剪贴板历史";
-    private const string PausedTooltip = "ClipBar · 剪贴板历史（已暂停）";
+    private static string DefaultTooltip => L.Get("Tray.Tooltip");
+    private static string PausedTooltip => L.Get("Tray.PausedTooltip");
 
     private readonly TaskbarIcon _tray;
-    private readonly Action _open;
+    private readonly Action<PasteWindowSnapshot> _open;
     private readonly Action _settings;
     private readonly Action _checkUpdates;
     private readonly Action _clear;
@@ -21,7 +22,7 @@ public sealed class TrayService : IDisposable
     private bool _disposed;
 
     public TrayService(
-        Action open,
+        Action<PasteWindowSnapshot> open,
         Action settings,
         Action checkUpdates,
         Action clear,
@@ -43,7 +44,9 @@ public sealed class TrayService : IDisposable
             Icon = LoadIcon(),
         };
 
-        _tray.TrayLeftMouseUp += (_, _) => open();
+        // Both tray routes freeze the originating window at the actual user request. The
+        // panel can only start an asynchronous focus proof if that origin is still live.
+        _tray.TrayLeftMouseUp += (_, _) => _open(NativePasteEnvironment.SnapshotForeground());
         _tray.TrayRightMouseUp += (_, _) => ShowMenu();
     }
 
@@ -54,15 +57,25 @@ public sealed class TrayService : IDisposable
     /// <summary>Built on every open so the pause label reflects the current state (A2).</summary>
     private IReadOnlyList<TrayMenuEntry> BuildMenu() =>
     [
-        TrayMenuEntry.Item("打开剪贴板", _open, bold: true),
+        OpenEntry(_open, NativePasteEnvironment.SnapshotForeground),
         TrayMenuEntry.Separator(),
-        TrayMenuEntry.Item(_isCapturePaused() ? "恢复捕获" : "暂停捕获", _toggleCapture),
-        TrayMenuEntry.Item("设置", _settings),
-        TrayMenuEntry.Item("检查更新", _checkUpdates),
-        TrayMenuEntry.Item("清空全部历史", _clear),
+        TrayMenuEntry.Item(_isCapturePaused() ? L.Get("Tray.Resume") : L.Get("Tray.Pause"), _toggleCapture),
+        TrayMenuEntry.Item(L.Get("Common.Settings"), _settings),
+        TrayMenuEntry.Item(L.Get("Tray.Updates"), _checkUpdates),
+        TrayMenuEntry.Item(L.Get("Tray.Clear"), _clear),
         TrayMenuEntry.Separator(),
-        TrayMenuEntry.Item("退出", _exit),
+        TrayMenuEntry.Item(L.Get("Tray.Exit"), _exit),
     ];
+
+    internal static TrayMenuEntry OpenEntry(Action<PasteWindowSnapshot> open, Func<PasteWindowSnapshot> snapshotForeground)
+        => new(L.Get("Tray.Open"), null, Bold: true)
+        {
+            PrepareAction = () =>
+            {
+                var origin = snapshotForeground();
+                return () => open(origin);
+            },
+        };
 
     public void ShowBalloon(string title, string message)
     {
@@ -88,7 +101,7 @@ public sealed class TrayService : IDisposable
             ? point
             : DefaultAnchor();
 
-        var window = TrayMenuWindow.Create(BuildMenu());
+        var window = TrayMenuWindow.Create(BuildMenu(), width: 0);
         window.Closed += (_, _) =>
         {
             if (ReferenceEquals(_menuWindow, window))

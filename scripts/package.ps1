@@ -1,5 +1,5 @@
 # Build trusted ClipBar source only. No tests, data copy, process termination or release upload.
-# All generated state stays under a NEW OutputDirectory inside WorkspaceRoot.
+# Build products go to a new OutputDirectory inside WorkspaceRoot. The CLI home is shared.
 # Optional PackageSource selects an existing LOCAL feed/cache for offline builds.
 # Otherwise dotnet uses the caller's normal NuGet configuration.
 [CmdletBinding()]
@@ -8,7 +8,7 @@ param(
     [Parameter(Mandatory = $true)][string]$OutputDirectory,
     [Parameter(Mandatory = $true)][string]$WorkspaceRoot,
     [string]$PackageSource,
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.1.1'
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.2.0'
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -79,10 +79,14 @@ $environment = @{
     PYTHONUTF8 = '1'; PYTHONIOENCODING = 'utf-8'; PYTHONDONTWRITEBYTECODE = '1'
     DOTNET_CLI_TELEMETRY_OPTOUT = '1'; DOTNET_SKIP_FIRST_TIME_EXPERIENCE = '1'
     DOTNET_GENERATE_ASPNET_CERTIFICATE = 'false'; DOTNET_NOLOGO = '1'
-    DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE = '1'; DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER = '1'
-    MSBUILDDISABLENODEREUSE = '1'
+    DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE = 'true'; DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER = '1'
+    MSBUILDDISABLENODEREUSE = '1'; DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = 'false'
 }
-foreach ($name in @('TEMP', 'TMP', 'DOTNET_CLI_HOME', 'NUGET_PACKAGES', 'NUGET_HTTP_CACHE_PATH',
+# Reuse the CLI home. The SDK parses the workload advertising opt-out as a Boolean.
+$sharedDotnetHome = Join-Path $WorkspaceRoot 'tmp\clipbar-dotnet-home'
+New-Item -ItemType Directory -Path $sharedDotnetHome -Force | Out-Null
+$environment['DOTNET_CLI_HOME'] = $sharedDotnetHome
+foreach ($name in @('TEMP', 'TMP', 'NUGET_PACKAGES', 'NUGET_HTTP_CACHE_PATH',
                     'NUGET_SCRATCH', 'NUGET_PLUGINS_CACHE_PATH', 'DOTNET_BUNDLE_EXTRACT_BASE_DIR')) {
     $directory = Join-Path $staging $name.ToLowerInvariant()
     New-Item -ItemType Directory -Path $directory | Out-Null

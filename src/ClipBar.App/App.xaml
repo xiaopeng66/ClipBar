@@ -2,13 +2,25 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
-             xmlns:converters="clr-namespace:ClipBar.App.Converters">
+             xmlns:converters="clr-namespace:ClipBar.App.Converters"
+             xmlns:services="clr-namespace:ClipBar.App.Services">
     <Application.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
                 <ui:ThemesDictionary Theme="Dark" />
                 <ui:ControlsDictionary />
+                <ResourceDictionary Source="/ClipBar;component/Themes/WindowChrome.xaml" />
+                <ResourceDictionary Source="/ClipBar;component/Themes/HistoryTypeBadges.xaml" />
             </ResourceDictionary.MergedDictionaries>
+
+            <!-- Shadow WPF-UI's typography resources without replacing its control templates.
+                 The shared CLR values can also be used by standalone controls in STA tests. -->
+            <x:Static x:Key="ContentControlThemeFontFamily"
+                      Member="services:AppTypography.UiFontFamily" />
+            <x:Static x:Key="ControlContentThemeFontSize"
+                      Member="services:AppTypography.BodySize" />
+            <x:Static x:Key="ContentControlFontSize"
+                      Member="services:AppTypography.BodySize" />
 
             <!-- Our own window surface colour. ThemeService keeps it in sync with the active
                  theme; transient windows bind to it instead of WPF-UI's ApplicationBackgroundBrush
@@ -16,8 +28,20 @@
                  used to render white text on WPF-UI's light background after a system theme
                  switch). -->
             <SolidColorBrush x:Key="AppSurfaceBrush" Color="#F3F7FC" />
+            <SolidColorBrush x:Key="PreviewSurfaceBrush" Color="#FFFFFF" />
+            <SolidColorBrush x:Key="PreviewBorderBrush" Color="#3E5670" />
+            <SolidColorBrush x:Key="TextBadgeForegroundBrush" Color="#123C64" />
+            <SolidColorBrush x:Key="ImageBadgeForegroundBrush" Color="#155B4F" />
+            <SolidColorBrush x:Key="FileBadgeForegroundBrush" Color="#6A4B10" />
+            <SolidColorBrush x:Key="TypeBadgeBorderBrush" Color="#3E5670" />
+            <SolidColorBrush x:Key="TypeBadgeActiveBorderBrush" Color="#005FB9" />
             <SolidColorBrush x:Key="BrandBrush" Color="#0A83F2" />
             <SolidColorBrush x:Key="BrandStrongBrush" Color="#005FB9" />
+            <!-- A checked panel pin is filled, unlike the quiet history selection. -->
+            <SolidColorBrush x:Key="PanelPinCheckedBackgroundBrush" Color="#005FB9" />
+            <SolidColorBrush x:Key="PanelPinCheckedHoverBrush" Color="#0052A2" />
+            <SolidColorBrush x:Key="PanelPinCheckedPressedBrush" Color="#00488D" />
+            <SolidColorBrush x:Key="PanelPinCheckedForegroundBrush" Color="#FFFFFF" />
             <SolidColorBrush x:Key="LogoBackgroundBrush" Color="#005FB9" />
             <SolidColorBrush x:Key="LogoForegroundBrush" Color="#FFFFFF" />
             <!-- The title-bar mark draws the brand artwork from theme-aware parts, so the
@@ -39,10 +63,30 @@
             <SolidColorBrush x:Key="TextBadgeBrush" Color="#E8F2FF" />
             <SolidColorBrush x:Key="ImageBadgeBrush" Color="#E3F5F1" />
             <SolidColorBrush x:Key="FileBadgeBrush" Color="#FFF3D8" />
+            <SolidColorBrush x:Key="TrayMenuHoverBrush" Color="#CCE2FF" />
+            <SolidColorBrush x:Key="TrayMenuPressedBrush" Color="#B5D4FA" />
+            <SolidColorBrush x:Key="TrayMenuHighlightForegroundBrush" Color="#14263D" />
+            <SolidColorBrush x:Key="TruncationBadgeBackgroundBrush" Color="#FFF4CE" />
+            <SolidColorBrush x:Key="TruncationBadgeForegroundBrush" Color="#14263D" />
 
             <BooleanToVisibilityConverter x:Key="BoolToVisibility" />
             <converters:ThumbnailSizeConverter x:Key="ThumbnailSize" />
             <converters:FilterAppearanceConverter x:Key="FilterAppearance" />
+
+            <Style x:Key="TruncationBadge" TargetType="Border">
+                <Setter Property="Visibility" Value="{Binding IsTruncated, Converter={StaticResource BoolToVisibility}}" />
+                <Setter Property="ToolTip" Value="{Binding TruncationDescription}" />
+                <Setter Property="Focusable" Value="False" />
+                <Setter Property="Margin" Value="6,0,0,0" />
+                <Setter Property="Padding" Value="4,0" />
+                <Setter Property="Height" Value="16" />
+                <Setter Property="CornerRadius" Value="3" />
+                <Setter Property="VerticalAlignment" Value="Center" />
+                <Setter Property="Background" Value="{DynamicResource TruncationBadgeBackgroundBrush}" />
+                <Setter Property="TextElement.Foreground" Value="{DynamicResource TruncationBadgeForegroundBrush}" />
+                <Setter Property="TextElement.FontSize" Value="{x:Static services:AppTypography.MetadataSize}" />
+                <Setter Property="TextElement.FontWeight" Value="{x:Static services:AppTypography.NormalWeight}" />
+            </Style>
 
             <Style x:Key="ItemActionButton" TargetType="Button">
                 <Setter Property="Width" Value="26" />
@@ -51,43 +95,24 @@
                 <Setter Property="Margin" Value="2,0,0,0" />
                 <Setter Property="Background" Value="Transparent" />
                 <Setter Property="BorderThickness" Value="0" />
+                <!-- Keep layout and Tab navigation, but no invisible mouse targets. -->
                 <Setter Property="Opacity" Value="0" />
+                <Setter Property="IsHitTestVisible" Value="False" />
                 <Setter Property="Cursor" Value="Hand" />
-                <Setter Property="FocusVisualStyle" Value="{x:Null}" />
-                <Setter Property="Template">
-                    <Setter.Value>
-                        <ControlTemplate TargetType="Button">
-                            <Border x:Name="Bg" CornerRadius="6" Background="Transparent">
-                                <ContentPresenter HorizontalAlignment="Center"
-                                                  VerticalAlignment="Center" />
-                            </Border>
-                            <ControlTemplate.Triggers>
-                                <Trigger Property="IsMouseOver" Value="True">
-                                    <Setter TargetName="Bg" Property="Background"
-                                            Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
-                                </Trigger>
-                                <Trigger Property="IsPressed" Value="True">
-                                    <Setter TargetName="Bg" Property="Background"
-                                            Value="{DynamicResource SubtleFillColorTertiaryBrush}" />
-                                </Trigger>
-                                <Trigger Property="IsKeyboardFocusWithin" Value="True">
-                                    <Setter TargetName="Bg" Property="Background"
-                                            Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
-                                </Trigger>
-                            </ControlTemplate.Triggers>
-                        </ControlTemplate>
-                    </Setter.Value>
-                </Setter>
+                <Setter Property="FocusVisualStyle" Value="{StaticResource AppKeyboardFocus}" />
+                <Setter Property="Template" Value="{StaticResource AppIconButtonTemplate}" />
                 <Style.Triggers>
+                    <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                        <Setter Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+                    </Trigger>
                     <DataTrigger Binding="{Binding IsPointerOver}" Value="True">
                         <Setter Property="Opacity" Value="1" />
+                        <Setter Property="IsHitTestVisible" Value="True" />
                     </DataTrigger>
-                    <DataTrigger Binding="{Binding IsPinned}" Value="True">
+                    <DataTrigger Binding="{Binding Path=(services:ItemActionDisclosure.IsKeyboardDisclosureOpen), RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True">
                         <Setter Property="Opacity" Value="1" />
+                        <Setter Property="IsHitTestVisible" Value="True" />
                     </DataTrigger>
-                    <Trigger Property="IsKeyboardFocusWithin" Value="True">
-                        <Setter Property="Opacity" Value="1" />
-                    </Trigger>
                 </Style.Triggers>
             </Style>
 

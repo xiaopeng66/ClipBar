@@ -1,287 +1,407 @@
-﻿<Window x:Class="ClipBar.App.SettingsWindow"
-                 xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-                 xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
-                 Title="ClipBar 设置"
-                 Width="560"
-                 Height="660"
-                 MinWidth="560"
-                 MinHeight="480"
-                 WindowStartupLocation="CenterScreen"
-                 WindowStyle="None"
-                 ResizeMode="CanResize"
-                 Background="{DynamicResource AppSurfaceBrush}"
-                 Topmost="True"
-                 FontFamily="Segoe UI Variable Text, Segoe UI"
-                 FontSize="13"
-                 TextOptions.TextFormattingMode="Ideal"
-                 TextOptions.TextRenderingMode="ClearType"
-                 UseLayoutRounding="True">
-
+<Window x:Class="ClipBar.App.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+        xmlns:loc="clr-namespace:ClipBar.App.Localization"
+        xmlns:services="clr-namespace:ClipBar.App.Services"
+        Title="{loc:Text Key=Settings.Title}"
+        Width="560" Height="660" MinWidth="560" MinHeight="480"
+        WindowStartupLocation="CenterScreen" WindowStyle="None" ResizeMode="CanResize"
+        Background="{DynamicResource AppSurfaceBrush}" Topmost="False"
+        FontFamily="{x:Static services:AppTypography.UiFontFamily}"
+        FontSize="{x:Static services:AppTypography.BodySize}"
+        FontWeight="{x:Static services:AppTypography.NormalWeight}"
+        TextOptions.TextFormattingMode="Ideal" TextOptions.TextRenderingMode="ClearType"
+        UseLayoutRounding="True">
     <Window.Resources>
-        <Style x:Key="SectionTitle" TargetType="TextBlock">
-            <Setter Property="FontSize" Value="14" />
-            <Setter Property="FontWeight" Value="SemiBold" />
-            <Setter Property="Margin" Value="0,0,0,8" />
-        </Style>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/ClipBar;component/Themes/WindowChrome.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        <Style TargetType="Button" BasedOn="{StaticResource AppFormButton}" />
+        <Style TargetType="ui:Button" BasedOn="{StaticResource AppDialogButton}" />
         <Style x:Key="Section" TargetType="StackPanel">
-            <Setter Property="Margin" Value="0,0,0,20" />
+            <Setter Property="Margin" Value="0,0,0,18" />
         </Style>
-
-        <!-- Slim overlay scrollbar: the stock WPF one is a chunky grey column with arrow
-             buttons that reads as a separate widget next to the Mica window. -->
-        <Style TargetType="ScrollBar">
-            <Setter Property="Width" Value="8" />
-            <Setter Property="MinWidth" Value="8" />
-            <Setter Property="Background" Value="Transparent" />
+        <Style x:Key="FieldLabel" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+            <Setter Property="FontSize" Value="{x:Static services:AppTypography.BodySize}" />
+            <Setter Property="FontWeight" Value="{x:Static services:AppTypography.SemiBoldWeight}" />
+            <Setter Property="Margin" Value="0,0,0,6" />
+        </Style>
+        <Style x:Key="Hint" TargetType="TextBlock">
+            <Setter Property="TextWrapping" Value="Wrap" />
+            <Setter Property="FontSize" Value="{x:Static services:AppTypography.SecondarySize}" />
+            <Setter Property="FontWeight" Value="{x:Static services:AppTypography.NormalWeight}" />
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+            <Setter Property="Margin" Value="0,6,0,0" />
+        </Style>
+        <Style x:Key="TabHeader" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+            <Setter Property="FontSize" Value="{x:Static services:AppTypography.BodySize}" />
+            <Setter Property="FontWeight" Value="{x:Static services:AppTypography.NormalWeight}" />
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=TabItem}}" Value="True">
+                    <Setter Property="FontWeight" Value="{x:Static services:AppTypography.SemiBoldWeight}" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="CategoryScroll" TargetType="ScrollViewer" BasedOn="{StaticResource AppGutterScrollViewer}">
+            <Setter Property="VerticalScrollBarVisibility" Value="Auto" />
+            <Setter Property="HorizontalScrollBarVisibility" Value="Disabled" />
+            <Setter Property="Padding" Value="0,0,0,8" />
+        </Style>
+        <Style TargetType="TabItem">
+            <Setter Property="FocusVisualStyle" Value="{StaticResource AppKeyboardFocus}" />
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="VerticalContentAlignment" Value="Stretch" />
+            <Setter Property="FontSize" Value="{x:Static services:AppTypography.BodySize}" />
+            <Setter Property="FontWeight" Value="{x:Static services:AppTypography.NormalWeight}" />
             <Setter Property="Template">
                 <Setter.Value>
-                    <ControlTemplate TargetType="ScrollBar">
-                        <Grid Background="Transparent">
-                            <Track x:Name="PART_Track" IsDirectionReversed="True">
-                                <Track.DecreaseRepeatButton>
-                                    <RepeatButton Command="ScrollBar.PageUpCommand"
-                                                  Opacity="0"
-                                                  Focusable="False" />
-                                </Track.DecreaseRepeatButton>
-                                <Track.IncreaseRepeatButton>
-                                    <RepeatButton Command="ScrollBar.PageDownCommand"
-                                                  Opacity="0"
-                                                  Focusable="False" />
-                                </Track.IncreaseRepeatButton>
-                                <Track.Thumb>
-                                    <Thumb>
-                                        <Thumb.Template>
-                                            <ControlTemplate TargetType="Thumb">
-                                                <Border Margin="1,0,1,0"
-                                                        CornerRadius="3"
-                                                        Background="{DynamicResource ControlStrongFillColorDefaultBrush}"
-                                                        Opacity="0.6" />
-                                            </ControlTemplate>
-                                        </Thumb.Template>
-                                    </Thumb>
-                                </Track.Thumb>
-                            </Track>
-                        </Grid>
+                    <ControlTemplate TargetType="TabItem">
+                        <Border x:Name="TabBorder" Padding="6,9" BorderThickness="0,0,0,2"
+                                BorderBrush="Transparent" Background="Transparent">
+                            <ContentPresenter x:Name="HeaderPresenter" ContentSource="Header"
+                                              RecognizesAccessKey="True"
+                                              TextElement.Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                              TextElement.FontSize="{x:Static services:AppTypography.BodySize}"
+                                              TextElement.FontWeight="{x:Static services:AppTypography.NormalWeight}"
+                                              HorizontalAlignment="Stretch" VerticalAlignment="Center" />
+                        </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter Property="Width" Value="12" />
+                                <Setter TargetName="TabBorder" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="TabBorder" Property="BorderBrush" Value="{DynamicResource SystemAccentColorBrush}" />
+                                <Setter TargetName="TabBorder" Property="Background" Value="{DynamicResource ControlFillColorSecondaryBrush}" />
+                                <Setter TargetName="HeaderPresenter" Property="TextElement.FontWeight"
+                                        Value="{x:Static services:AppTypography.SemiBoldWeight}" />
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
         </Style>
+        <!-- Headers receive equal, finite widths so English labels wrap on a 400 DIP surface. -->
+        <Style TargetType="TabControl">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TabControl">
+                        <Grid KeyboardNavigation.TabNavigation="Local">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <UniformGrid IsItemsHost="True" Columns="4" Rows="1" Margin="0,0,12,0" />
+                            <ContentPresenter x:Name="PART_SelectedContentHost" Grid.Row="1" Margin="0,12,0,0"
+                                              ContentSource="SelectedContent" />
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <!-- Local to the backup disclosure: reveal the fixed-position body without
+             inheriting WPF-UI's translating content-border animation. -->
+        <Style x:Key="BackupDetailsHeader" TargetType="ToggleButton">
+            <Setter Property="Padding" Value="12" />
+            <Setter Property="MinHeight" Value="40" />
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+            <Setter Property="FocusVisualStyle" Value="{StaticResource AppKeyboardFocus}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="HeaderSurface" Background="Transparent" Padding="{TemplateBinding Padding}" CornerRadius="4">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <ContentPresenter ContentSource="Content" VerticalAlignment="Center" RecognizesAccessKey="True" />
+                                <ui:SymbolIcon x:Name="Arrow" Grid.Column="1" Symbol="ChevronDown24" FontSize="16"
+                                               Margin="12,0,0,0" VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5">
+                                    <ui:SymbolIcon.RenderTransform><RotateTransform /></ui:SymbolIcon.RenderTransform>
+                                </ui:SymbolIcon>
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Arrow" Property="RenderTransform"><Setter.Value><RotateTransform Angle="180" /></Setter.Value></Setter>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="HeaderSurface" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="HeaderSurface" Property="Background" Value="{DynamicResource SubtleFillColorTertiaryBrush}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <ControlTemplate x:Key="BackupDetailsTemplate" TargetType="Expander">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                        BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="4">
+                    <ToggleButton Style="{StaticResource BackupDetailsHeader}"
+                                  Content="{TemplateBinding Header}" ContentTemplate="{TemplateBinding HeaderTemplate}"
+                                  HorizontalContentAlignment="Stretch" VerticalContentAlignment="Center"
+                                  Focusable="True" IsTabStop="True"
+                                  IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}" />
+                </Border>
+                <Border x:Name="BackupDetailsReveal" Grid.Row="1" ClipToBounds="True"
+                        MaxHeight="0" Visibility="Collapsed">
+                    <!-- Vertical StackPanel measures the paragraph at its natural height
+                         even while the enclosing border reveals only part of it. -->
+                    <StackPanel>
+                        <ContentPresenter ContentSource="Content" Margin="{TemplateBinding Padding}"
+                                          HorizontalAlignment="Stretch" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </ControlTemplate>
+        <Style TargetType="ScrollBar" BasedOn="{StaticResource AppScrollBar}" />
+        </ResourceDictionary>
     </Window.Resources>
-
+    <Border Style="{StaticResource AppWindowFrame}">
     <Grid TextElement.Foreground="{DynamicResource TextFillColorPrimaryBrush}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
-
-        <Border Grid.Row="0"
-                Background="Transparent"
-                MouseLeftButtonDown="TitleDrag_MouseLeftButtonDown">
-            <Grid Height="34">
-                <TextBlock Text="ClipBar 设置"
-                           VerticalAlignment="Center"
-                           Margin="24,0,0,0"
-                           FontSize="13"
-                           Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
-                <Button Width="40"
-                        Height="28"
-                        HorizontalAlignment="Right"
-                        Margin="0,0,12,0"
-                        VerticalAlignment="Center"
-                        Background="Transparent"
-                        BorderThickness="0"
-                        Content="&#xE711;"
-                        FontFamily="Segoe MDL2 Assets"
-                        FontSize="10"
-                        Foreground="{DynamicResource TextFillColorSecondaryBrush}"
-                        Click="Close_Click"
-                        AutomationProperties.Name="关闭" />
+        <Border Style="{StaticResource AppWindowHeader}" MouseLeftButtonDown="TitleDrag_MouseLeftButtonDown">
+            <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <TextBlock Text="{loc:Text Key=Settings.Title}" Style="{StaticResource AppWindowTitle}" />
+                <Button Grid.Column="1" Style="{StaticResource AppWindowCloseButton}" Click="Close_Click"
+                        AutomationProperties.Name="{loc:Text Key=Common.Close}" ToolTip="{loc:Text Key=Common.Close}">
+                    <ui:SymbolIcon Symbol="Dismiss24" FontSize="16"
+                                   Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                </Button>
             </Grid>
         </Border>
-
-        <!-- Content keeps a 24px inset while the slim scrollbar sits in its own 8px band
-             just inside the window edge, so it no longer floats detached at the far right. -->
-        <ScrollViewer Grid.Row="1"
-                      VerticalScrollBarVisibility="Auto"
-                      HorizontalScrollBarVisibility="Disabled"
-                      Margin="24,0,8,0"
-                      Padding="0,0,16,0">
-            <StackPanel>
-                <StackPanel Style="{StaticResource Section}">
-                    <TextBlock Text="快捷键" Style="{StaticResource SectionTitle}" />
-                    <TextBox x:Name="HotkeyBox" AutomationProperties.Name="快捷键" Height="34" VerticalContentAlignment="Center" />
-                </StackPanel>
-
-                <StackPanel Style="{StaticResource Section}">
-                    <TextBlock Text="历史" Style="{StaticResource SectionTitle}" />
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="120" />
-                            <ColumnDefinition Width="*" />
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Text="最多保存（非固定）" VerticalAlignment="Center" />
-                        <TextBox x:Name="MaxItemsBox" AutomationProperties.Name="最多保存条数" Grid.Column="1" Margin="12,0,0,0" Height="34"
-                                 VerticalContentAlignment="Center" />
-                        <TextBlock Grid.Column="2" Margin="12,0,0,0" VerticalAlignment="Center"
-                                   Foreground="{DynamicResource TextFillColorTertiaryBrush}"
-                                   Text="固定项不参与淘汰，范围 10–5000" />
-                    </Grid>
-                </StackPanel>
-
-                <StackPanel Style="{StaticResource Section}">
-                    <TextBlock Text="外观" Style="{StaticResource SectionTitle}" />
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="180" />
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Text="主题" VerticalAlignment="Center" />
-                        <ComboBox x:Name="ThemeBox" AutomationProperties.Name="主题" Grid.Column="1" Margin="12,0,0,0" Height="34"
-                                  SelectedValuePath="Tag">
-                            <ComboBoxItem Content="跟随系统" Tag="System" />
-                            <ComboBoxItem Content="浅色" Tag="Light" />
-                            <ComboBoxItem Content="深色" Tag="Dark" />
-                        </ComboBox>
-                    </Grid>
-                    <Grid Margin="0,10,0,0">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="180" />
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Text="图片预览" VerticalAlignment="Center" />
-                        <ComboBox x:Name="ImagePreviewBox" AutomationProperties.Name="图片预览" Grid.Column="1" Margin="12,0,0,0" Height="34"
-                                  SelectedValuePath="Tag">
-                            <ComboBoxItem Content="大（自适应）" Tag="Large" />
-                            <ComboBoxItem Content="中（160×120）" Tag="Medium" />
-                            <ComboBoxItem Content="小（左侧图标）" Tag="Small" />
-                        </ComboBox>
-                    </Grid>
-                </StackPanel>
-
-                <StackPanel Style="{StaticResource Section}">
-                    <TextBlock Text="行为" Style="{StaticResource SectionTitle}" />
-                    <Grid Margin="0,0,0,10">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="240" />
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Text="面板位置" VerticalAlignment="Center" />
-                        <ComboBox x:Name="PanelPositionBox" AutomationProperties.Name="面板位置"
-                                  Grid.Column="1"
-                                  Margin="12,0,0,0"
-                                  Height="34"
-                                  SelectedValuePath="Tag">
-                            <ComboBoxItem Content="记住上次位置" Tag="Remember" />
-                            <ComboBoxItem Content="鼠标所在显示器居中" Tag="MonitorCenter" />
-                            <ComboBoxItem Content="跟随鼠标指针（智能展开）" Tag="CursorAnchor" />
-                        </ComboBox>
-                    </Grid>
-                    <CheckBox x:Name="PasteOnClickCheck" Content="点击条目后自动粘贴到之前的窗口" Margin="0,0,0,8" />
-                    <CheckBox x:Name="KeepPanelOpenCheck" Content="粘贴后保持面板打开（便于连续粘贴）" Margin="0,0,0,8" />
-                    <CheckBox x:Name="StartWithWindowsCheck" Content="开机自动启动" Margin="0,0,0,8" />
-                    <CheckBox x:Name="AutoCheckUpdatesCheck"
-                              Content="启动时自动检查更新"
-                              AutomationProperties.Name="自动检查更新"
-                              Margin="0,0,0,8" />
-                    <CheckBox x:Name="CaptureImagesCheck" Content="记录图片" Margin="0,0,0,8" />
-                    <CheckBox x:Name="CaptureFilesCheck" Content="记录文件列表" Margin="0,0,0,8" />
-                    <CheckBox x:Name="CaptureHtmlCheck" Content="保留富文本 HTML 格式" Margin="0,0,0,14" />
-
-                    <TextBlock Text="原生浮动剪贴板"
-                               FontWeight="SemiBold"
-                               Margin="0,0,0,6" />
-                    <TextBlock Text="按住左键不动或拖选文字后，在指针旁显示 ClipBar 的浮动按钮，悬停展开剪贴板列表。"
-                               TextWrapping="Wrap"
-                               Margin="0,0,0,8"
-                               Foreground="{DynamicResource TextFillColorTertiaryBrush}" />
-                    <CheckBox x:Name="NativeFloatingCheck" Content="启用原生浮动剪贴板" Margin="0,0,0,8" />
-                    <CheckBox x:Name="InvokeOnDragCheck" Content="拖选文字后也显示浮动按钮（快速打开剪贴板列表）" Margin="0,0,0,10" />
-                    <Grid Margin="0,0,0,10">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="120" />
-                            <ColumnDefinition Width="*" />
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Text="长按触发时长" VerticalAlignment="Center" />
-                        <TextBox x:Name="HoldDurationBox"
-                                 AutomationProperties.Name="长按触发时长"
-                                 Grid.Column="1"
-                                 Margin="12,0,0,0"
-                                 Height="34"
-                                 VerticalContentAlignment="Center" />
-                        <TextBlock Grid.Column="2"
-                                   Margin="12,0,0,0"
-                                   VerticalAlignment="Center"
-                                   Foreground="{DynamicResource TextFillColorTertiaryBrush}"
-                                   Text="毫秒，范围 200–2000，默认 600" />
-                    </Grid>
-                </StackPanel>
-
-                <StackPanel Style="{StaticResource Section}">
-                    <TextBlock Text="排除的应用" Style="{StaticResource SectionTitle}" />
-                    <TextBox x:Name="ExcludedAppsBox" AutomationProperties.Name="排除的应用"
-                             Height="96"
-                             AcceptsReturn="True"
-                             TextWrapping="Wrap"
-                             VerticalScrollBarVisibility="Auto" />
-                </StackPanel>
-
-                <StackPanel Style="{StaticResource Section}">
-                    <TextBlock Text="右键菜单动作" Style="{StaticResource SectionTitle}" />
-                    <CheckBox x:Name="BingSearchCheck"
-                              Content="显示「用 Bing 搜索」（仅文本条目）"
-                              Margin="0,0,0,6" />
-                    <TextBlock Text="关闭后，右键文本条目不再显示这项。"
-                               FontSize="11"
-                               TextWrapping="Wrap"
-                               Foreground="{DynamicResource TextFillColorTertiaryBrush}" />
-                </StackPanel>
-            </StackPanel>
-        </ScrollViewer>
-
-        <!-- Footer. No success message any more: it used to share the single row with the five
-             buttons, so it ellipsised to "已应用，设置立即..." and read as clipped UI. Validation
-             failures still need to be visible, so they get their own full-width row above the
-             buttons where nothing can overlap them. -->
-        <Grid Grid.Row="2" Margin="24,14,24,18">
+        <TabControl x:Name="SettingsCategories" Grid.Row="1" Margin="16,4,4,0" SelectedIndex="0"
+                    Background="Transparent" BorderThickness="0">
+            <TabItem x:Name="GeneralCategory" AutomationProperties.Name="{loc:Text Key=Settings.Category.General}">
+                <TabItem.Header><TextBlock Text="{loc:Text Key=Settings.Category.General}" Style="{StaticResource TabHeader}" TextWrapping="Wrap" TextAlignment="Center" /></TabItem.Header>
+                <ScrollViewer Style="{StaticResource CategoryScroll}">
+                    <StackPanel>
+                        <StackPanel Style="{StaticResource Section}">
+                            <TextBlock Text="{loc:Text Key=Settings.Hotkey}" Style="{StaticResource FieldLabel}" />
+                            <TextBox x:Name="HotkeyBox" AutomationProperties.Name="{loc:Text Key=Settings.Hotkey}"
+                                     Height="34" VerticalContentAlignment="Center" />
+                        </StackPanel>
+                        <StackPanel Style="{StaticResource Section}">
+                            <TextBlock x:Name="MaxItemsLabel" Text="{loc:Text Key=Settings.MaxItemsUnknownCount}"
+                                       Style="{StaticResource FieldLabel}" TextWrapping="Wrap" />
+                            <TextBox x:Name="MaxItemsBox" AutomationProperties.Name="{loc:Text Key=Settings.MaxItems}"
+                                     Height="34" VerticalContentAlignment="Center" />
+                            <CheckBox x:Name="UnlimitedHistoryCheck"
+                                      AutomationProperties.Name="{loc:Text Key=Settings.UnlimitedHistory}"
+                                      Margin="0,6,0,0">
+                                <TextBlock Text="{loc:Text Key=Settings.UnlimitedHistory}" TextWrapping="Wrap" />
+                            </CheckBox>
+                            <TextBlock Text="{loc:Text Key=Settings.MaxItemsHint}" Style="{StaticResource Hint}" />
+                        </StackPanel>
+                        <StackPanel Style="{StaticResource Section}">
+                            <TextBlock Text="{loc:Text Key=Settings.Theme}" Style="{StaticResource FieldLabel}" />
+                            <ComboBox x:Name="ThemeBox" AutomationProperties.Name="{loc:Text Key=Settings.Theme}"
+                                      MinHeight="34" SelectedValuePath="Tag" HorizontalContentAlignment="Stretch">
+                                <ComboBoxItem Content="{loc:Text Key=Settings.Theme.System}" Tag="System" />
+                                <ComboBoxItem Content="{loc:Text Key=Settings.Theme.Light}" Tag="Light" />
+                                <ComboBoxItem Content="{loc:Text Key=Settings.Theme.Dark}" Tag="Dark" />
+                            </ComboBox>
+                        </StackPanel>
+                        <StackPanel Style="{StaticResource Section}">
+                            <TextBlock Text="{loc:Text Key=Settings.ImagePreview}" Style="{StaticResource FieldLabel}" />
+                            <ComboBox x:Name="ImagePreviewBox" AutomationProperties.Name="{loc:Text Key=Settings.ImagePreview}"
+                                      MinHeight="34" SelectedValuePath="Tag" HorizontalContentAlignment="Stretch">
+                                <ComboBoxItem Content="{loc:Text Key=Settings.ImagePreview.Large}" Tag="Large" />
+                                <ComboBoxItem Content="{loc:Text Key=Settings.ImagePreview.Medium}" Tag="Medium" />
+                                <ComboBoxItem Content="{loc:Text Key=Settings.ImagePreview.Small}" Tag="Small" />
+                            </ComboBox>
+                        </StackPanel>
+                        <StackPanel Style="{StaticResource Section}">
+                            <TextBlock Text="{loc:Text Key=Settings.Language}" Style="{StaticResource FieldLabel}" />
+                            <ComboBox x:Name="LanguageBox" AutomationProperties.Name="{loc:Text Key=Settings.Language}"
+                                      MinHeight="34" SelectedValuePath="Tag" HorizontalContentAlignment="Stretch">
+                                <ComboBoxItem Content="{loc:Text Key=Settings.Language.Chinese}" Tag="zh-CN" />
+                                <ComboBoxItem Content="{loc:Text Key=Settings.Language.English}" Tag="en" />
+                            </ComboBox>
+                            <TextBlock Text="{loc:Text Key=Settings.LanguageHint}" Style="{StaticResource Hint}" />
+                        </StackPanel>
+                        <CheckBox x:Name="StartWithWindowsCheck" AutomationProperties.Name="{loc:Text Key=Settings.StartWithWindows}" Margin="0,0,0,10">
+                            <TextBlock Text="{loc:Text Key=Settings.StartWithWindows}" TextWrapping="Wrap" />
+                        </CheckBox>
+                        <CheckBox x:Name="AutoCheckUpdatesCheck" AutomationProperties.Name="{loc:Text Key=Settings.AutoCheckUpdates}" Margin="0,0,0,10">
+                            <TextBlock Text="{loc:Text Key=Settings.AutoCheckUpdates}" TextWrapping="Wrap" />
+                        </CheckBox>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+            <TabItem AutomationProperties.Name="{loc:Text Key=Settings.Category.CapturePaste}">
+                <TabItem.Header><TextBlock Text="{loc:Text Key=Settings.Category.CapturePaste}" Style="{StaticResource TabHeader}" TextWrapping="Wrap" TextAlignment="Center" /></TabItem.Header>
+                <ScrollViewer Style="{StaticResource CategoryScroll}">
+                    <StackPanel>
+                        <StackPanel Style="{StaticResource Section}">
+                            <TextBlock Text="{loc:Text Key=Settings.Group.Capture}" Style="{StaticResource FieldLabel}" />
+                            <CheckBox x:Name="CaptureImagesCheck" AutomationProperties.Name="{loc:Text Key=Settings.CaptureImages}" Margin="0,0,0,10">
+                                <TextBlock Text="{loc:Text Key=Settings.CaptureImages}" TextWrapping="Wrap" />
+                            </CheckBox>
+                            <CheckBox x:Name="CaptureFilesCheck" AutomationProperties.Name="{loc:Text Key=Settings.CaptureFiles}" Margin="0,0,0,10">
+                                <TextBlock Text="{loc:Text Key=Settings.CaptureFiles}" TextWrapping="Wrap" />
+                            </CheckBox>
+                            <CheckBox x:Name="CaptureHtmlCheck" AutomationProperties.Name="{loc:Text Key=Settings.CaptureHtml}">
+                                <TextBlock Text="{loc:Text Key=Settings.CaptureHtml}" TextWrapping="Wrap" />
+                            </CheckBox>
+                        </StackPanel>
+                        <StackPanel Style="{StaticResource Section}">
+                            <CheckBox x:Name="PasteOnClickCheck" AutomationProperties.Name="{loc:Text Key=Settings.PasteOnClick}"
+                                      AutomationProperties.HelpText="{loc:Text Key=Settings.PasteOnClickHint}" Margin="0,0,0,4">
+                                <TextBlock Text="{loc:Text Key=Settings.PasteOnClick}" TextWrapping="Wrap" />
+                            </CheckBox>
+                            <TextBlock Text="{loc:Text Key=Settings.PasteOnClickHint}" Style="{StaticResource Hint}" Margin="0" />
+                        </StackPanel>
+                        <StackPanel Style="{StaticResource Section}">
+                            <TextBlock Text="{loc:Text Key=Settings.ExcludedApps}" Style="{StaticResource FieldLabel}" />
+                            <TextBox x:Name="ExcludedAppsBox" AutomationProperties.Name="{loc:Text Key=Settings.ExcludedApps}"
+                                     AutomationProperties.HelpText="{loc:Text Key=Settings.ExcludedAppsHint}"
+                                     Height="104" AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                                     services:GutterTextBoxHost.IsEnabled="True" />
+                            <TextBlock Text="{loc:Text Key=Settings.ExcludedAppsHint}" Style="{StaticResource Hint}" />
+                        </StackPanel>
+                        <StackPanel Style="{StaticResource Section}" Margin="0">
+                            <CheckBox x:Name="BingSearchCheck" AutomationProperties.Name="{loc:Text Key=Settings.BingSearch}"
+                                      AutomationProperties.HelpText="{loc:Text Key=Settings.BingSearchHint}">
+                                <TextBlock Text="{loc:Text Key=Settings.BingSearch}" TextWrapping="Wrap" />
+                            </CheckBox>
+                            <TextBlock Text="{loc:Text Key=Settings.BingSearchHint}" Style="{StaticResource Hint}" />
+                        </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+            <TabItem x:Name="PanelFloatingCategory" AutomationProperties.Name="{loc:Text Key=Settings.Category.PanelFloating}">
+                <TabItem.Header><TextBlock Text="{loc:Text Key=Settings.Category.PanelFloating}" Style="{StaticResource TabHeader}" TextWrapping="Wrap" TextAlignment="Center" /></TabItem.Header>
+                <ScrollViewer Style="{StaticResource CategoryScroll}">
+                    <StackPanel>
+                        <StackPanel Style="{StaticResource Section}">
+                            <CheckBox x:Name="OpenPanelPinnedByDefaultCheck" AutomationProperties.Name="{loc:Text Key=Settings.DefaultPin}"
+                                      AutomationProperties.HelpText="{loc:Text Key=Settings.DefaultPinHint}">
+                                <TextBlock Text="{loc:Text Key=Settings.DefaultPin}" TextWrapping="Wrap" />
+                            </CheckBox>
+                            <TextBlock Text="{loc:Text Key=Settings.DefaultPinHint}" Style="{StaticResource Hint}" />
+                        </StackPanel>
+                        <StackPanel Style="{StaticResource Section}">
+                            <TextBlock Text="{loc:Text Key=Settings.PanelPosition}" Style="{StaticResource FieldLabel}" />
+                            <ComboBox x:Name="PanelPositionBox" AutomationProperties.Name="{loc:Text Key=Settings.PanelPosition}"
+                                      MinHeight="34" SelectedValuePath="Tag" HorizontalContentAlignment="Stretch">
+                                <ComboBoxItem Content="{loc:Text Key=Settings.PanelPosition.Remember}" Tag="Remember" />
+                                <ComboBoxItem Content="{loc:Text Key=Settings.PanelPosition.MonitorCenter}" Tag="MonitorCenter" />
+                                <ComboBoxItem Content="{loc:Text Key=Settings.PanelPosition.CursorAnchor}" Tag="CursorAnchor" />
+                            </ComboBox>
+                        </StackPanel>
+                        <StackPanel Style="{StaticResource Section}">
+                            <TextBlock Text="{loc:Text Key=Settings.Group.Floating}" Style="{StaticResource FieldLabel}" />
+                            <TextBlock Text="{loc:Text Key=Settings.FloatingDescription}" Style="{StaticResource Hint}" Margin="0,0,0,8" />
+                            <CheckBox x:Name="NativeFloatingCheck" AutomationProperties.Name="{loc:Text Key=Settings.NativeFloating}"
+                                      AutomationProperties.HelpText="{loc:Text Key=Settings.FloatingDescription}" Margin="0,0,0,10">
+                                <TextBlock Text="{loc:Text Key=Settings.NativeFloating}" TextWrapping="Wrap" />
+                            </CheckBox>
+                            <CheckBox x:Name="InvokeOnDragCheck" AutomationProperties.Name="{loc:Text Key=Settings.InvokeOnDrag}">
+                                <TextBlock Text="{loc:Text Key=Settings.InvokeOnDrag}" TextWrapping="Wrap" />
+                            </CheckBox>
+                        </StackPanel>
+                        <StackPanel Style="{StaticResource Section}">
+                            <TextBlock Text="{loc:Text Key=Settings.HoldDuration}" Style="{StaticResource FieldLabel}" />
+                            <TextBox x:Name="HoldDurationBox" AutomationProperties.Name="{loc:Text Key=Settings.HoldDuration}"
+                                     AutomationProperties.HelpText="{loc:Text Key=Settings.HoldDurationHint}"
+                                     Height="34" VerticalContentAlignment="Center" />
+                            <TextBlock Text="{loc:Text Key=Settings.HoldDurationHint}" Style="{StaticResource Hint}" />
+                        </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+            <TabItem AutomationProperties.Name="{loc:Text Key=Settings.Category.FavoritesData}">
+                <TabItem.Header><TextBlock Text="{loc:Text Key=Settings.Category.FavoritesData}" Style="{StaticResource TabHeader}" TextWrapping="Wrap" TextAlignment="Center" /></TabItem.Header>
+                <ScrollViewer Style="{StaticResource CategoryScroll}">
+                    <StackPanel>
+                        <TextBlock Text="{loc:Text Key=Settings.ImmediateActionsHint}" Style="{StaticResource Hint}" Margin="0,0,0,12" />
+                        <!-- Single-column groups keep each action and its help together at narrow widths. -->
+                        <StackPanel Style="{StaticResource Section}">
+                            <TextBlock x:Name="FavoritesGroupLabel" Text="{loc:Text Key=Settings.Group.Collections}" Style="{StaticResource FieldLabel}" />
+                            <Button x:Name="ManageFavoritesButton" Content="{loc:Text Key=Settings.ManageFavorites}"
+                                    AutomationProperties.Name="{loc:Text Key=Settings.ManageFavorites}"
+                                    AutomationProperties.LabeledBy="{Binding ElementName=FavoritesGroupLabel}"
+                                    AutomationProperties.HelpText="{loc:Text Key=Settings.FavoritesHint}"
+                                    MinWidth="160" MinHeight="34" HorizontalAlignment="Left" Click="ManageFavorites_Click" />
+                            <TextBlock Text="{loc:Text Key=Settings.FavoritesHint}" Style="{StaticResource Hint}" />
+                        </StackPanel>
+                        <StackPanel Style="{StaticResource Section}">
+                            <TextBlock x:Name="DataFolderGroupLabel" Text="{loc:Text Key=Settings.Group.DataFolder}" Style="{StaticResource FieldLabel}" />
+                            <Button x:Name="OpenDataButton" Content="{loc:Text Key=Settings.OpenData}"
+                                    AutomationProperties.Name="{loc:Text Key=Settings.OpenData}"
+                                    AutomationProperties.LabeledBy="{Binding ElementName=DataFolderGroupLabel}"
+                                    AutomationProperties.HelpText="{loc:Text Key=Settings.DataFolderHint}"
+                                    MinWidth="160" MinHeight="34" HorizontalAlignment="Left" Click="OpenData_Click" />
+                            <TextBlock Text="{loc:Text Key=Settings.DataFolderHint}" Style="{StaticResource Hint}" />
+                        </StackPanel>
+                        <StackPanel Style="{StaticResource Section}" Margin="0">
+                            <TextBlock x:Name="ClearHistoryGroupLabel" Text="{loc:Text Key=Settings.Group.ClearHistory}" Style="{StaticResource FieldLabel}" />
+                            <Button x:Name="ClearHistoryButton" Content="{loc:Text Key=Settings.ClearHistory}"
+                                    Style="{StaticResource AppDestructiveFormButton}"
+                                    AutomationProperties.Name="{loc:Text Key=Settings.ClearHistory}"
+                                    AutomationProperties.LabeledBy="{Binding ElementName=ClearHistoryGroupLabel}"
+                                    AutomationProperties.HelpText="{loc:Text Key=Data.ClearSummaryHint}"
+                                    MinWidth="160" MinHeight="34" HorizontalAlignment="Left" Click="Clear_Click" />
+                            <!-- Scope, retained backups and non-secure erasure never depend on disclosure. -->
+                            <TextBlock Text="{loc:Text Key=Data.ClearSummaryHint}" Style="{StaticResource Hint}" />
+                            <Expander x:Name="BackupDetailsExpander" Margin="0,8,0,0" IsExpanded="False"
+                                      HorizontalContentAlignment="Stretch" Template="{StaticResource BackupDetailsTemplate}"
+                                      Expanded="BackupDetails_ExpansionChanged" Collapsed="BackupDetails_ExpansionChanged"
+                                      AutomationProperties.Name="{loc:Text Key=Data.BackupDetails}">
+                                <Expander.Header>
+                                    <TextBlock Text="{loc:Text Key=Data.BackupDetails}" TextWrapping="Wrap" TextAlignment="Left"
+                                               FontSize="{x:Static services:AppTypography.BodySize}"
+                                               Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                                </Expander.Header>
+                                <TextBlock Text="{loc:Text Key=Data.BackupRetentionHint}" Style="{StaticResource Hint}" />
+                            </Expander>
+                        </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+        </TabControl>
+        <Grid Grid.Row="2" Margin="16,12,16,16">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
-
-            <TextBlock x:Name="StatusText"
-                       Margin="0,0,0,10"
-                       FontSize="12"
-                       TextWrapping="Wrap"
-                       Foreground="{DynamicResource SystemFillColorCriticalBrush}"
-                       Visibility="Collapsed" />
-
-            <StackPanel Grid.Row="1"
-                        HorizontalAlignment="Right"
-                        Orientation="Horizontal">
-                <Button Content="打开数据目录" Click="OpenData_Click" Margin="0,0,8,0" />
-                <Button Content="清空全部历史" Click="Clear_Click" Margin="0,0,8,0" />
-                <Button Content="取消" Click="Cancel_Click" Margin="0,0,8,0" />
-                <ui:Button x:Name="SaveButton"
-                           Content="保存"
-                           Appearance="Primary"
-                           Click="Save_Click"
-                           Margin="0,0,8,0" />
-                <!-- Filled while there are unapplied edits, back to the plain outline once they
-                     are applied; see UpdateApplyButton in the code-behind. -->
-                <ui:Button x:Name="ApplyButton"
-                           Content="应用"
-                           Appearance="Secondary"
-                           Click="Apply_Click" />
+            <!-- Restart information is never displayed as a validation/persistence error. -->
+            <TextBlock x:Name="RestartText" Margin="0,0,0,10" TextWrapping="Wrap" FontSize="{x:Static services:AppTypography.SecondarySize}"
+                       FontWeight="{x:Static services:AppTypography.NormalWeight}"
+                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" Visibility="Collapsed"
+                       AutomationProperties.LiveSetting="Polite" />
+            <TextBlock x:Name="StatusText" Grid.Row="1" Margin="0,0,0,10" TextWrapping="Wrap" FontSize="{x:Static services:AppTypography.SecondarySize}"
+                       FontWeight="{x:Static services:AppTypography.NormalWeight}"
+                       Foreground="{DynamicResource SystemFillColorCriticalBrush}" Visibility="Collapsed"
+                       AutomationProperties.LiveSetting="Assertive" />
+            <StackPanel x:Name="ActionFooter" Grid.Row="2" HorizontalAlignment="Right" Orientation="Horizontal">
+                <Button x:Name="CancelButton" Content="{loc:Text Key=Common.Cancel}" Click="Cancel_Click"
+                        AutomationProperties.Name="{loc:Text Key=Common.Cancel}" MinWidth="96" Height="34" Margin="0,0,8,0" />
+                <ui:Button x:Name="SaveButton" Content="{loc:Text Key=Common.Save}" Click="Save_Click" Appearance="Primary"
+                           AutomationProperties.Name="{loc:Text Key=Common.Save}" MinWidth="96" Height="34" Margin="0,0,8,0" />
+                <ui:Button x:Name="ApplyButton" Content="{loc:Text Key=Common.Apply}" Click="Apply_Click" Appearance="Secondary"
+                           AutomationProperties.Name="{loc:Text Key=Common.Apply}" MinWidth="96" Height="34" />
             </StackPanel>
         </Grid>
     </Grid>
+    </Border>
 </Window>

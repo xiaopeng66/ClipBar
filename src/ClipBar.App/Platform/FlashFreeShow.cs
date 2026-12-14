@@ -1,97 +1,117 @@
-﻿using System.Windows;
+using System.Runtime.CompilerServices;
+using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Threading;
 
 namespace ClipBar.App.Platform;
 
-/// <summary>
-/// Removes the "first frame" flicker from transient windows (menus, dialogs, toasts).
-/// A window is shown while DWM-cloaked, so nothing is composited until WPF has laid out and
-/// rendered the real content; the cloak is released right after the first content render (or,
-/// as a fallback, on the next idle turn). This is the technique STranslate uses for its main
-/// window and it is the only reliable way to hide the half-painted frame WPF-UI produces while
-/// it applies the window surface and template.
-/// </summary>
+/// <summary>Keep a transient window cloaked while WPF prepares its first content.</summary>
+internal sealed record FlashFreeShowEffects(Func<bool> IsVisible, Action<IntPtr, bool> SetCloaked);
+
 public static class FlashFreeShow
 {
-    /// <summary>
-    /// Call immediately before <see cref="Window.Show"/> / <see cref="Window.ShowDialog"/>.
-    /// The cloak is installed at <c>SourceInitialized</c> (the HWND does not exist before that)
-    /// and released after the first rendered frame; <paramref name="afterFirstFrame"/> receives
-    /// focus/activation work that must not run while the window is still invisible.
-    /// </summary>
-    public static void Prepare(Window window, Action? afterFirstFrame = null)
-    {
-        var hwnd = IntPtr.Zero;
-        var released = false;
+    private static readonly ConditionalWeakTable<Window, Preparation> Preparations = new();
 
-        void Release()
+    /// <summary>Each preparation owns only this window instance's pending reveal and activation.</summary>
+    public static void Prepare(Window window, Action? afterFirstFrame = null)
+        => PrepareGuarded(window, afterFirstFrame, mayReveal: null);
+
+    internal static void PrepareGuarded(Window window, Action? afterFirstFrame, Func<bool>? mayReveal,
+        FlashFreeShowEffects? effects = null)
+    {
+        window.Dispatcher.VerifyAccess();
+        if (Preparations.TryGetValue(window, out var previous)) previous.Cancel();
+        var preparation = new Preparation(window, afterFirstFrame, mayReveal, effects);
+        Preparations.Add(window, preparation);
+        preparation.Attach();
+    }
+
+    private sealed class Preparation(Window window, Action? afterFirstFrame, Func<bool>? mayReveal,
+        FlashFreeShowEffects? effects)
+    {
+        private IntPtr _handle;
+        private bool _finished;
+        private int _frames;
+        private DispatcherOperation? _fallback;
+        private EventHandler? _rendering;
+
+        internal void Attach()
         {
-            if (released)
+            window.Closed += OnClosed;
+            window.IsVisibleChanged += OnVisibilityChanged;
+            window.ContentRendered += OnContentRendered;
+            _handle = new WindowInteropHelper(window).Handle;
+            if (_handle == IntPtr.Zero) window.SourceInitialized += OnSourceInitialized;
+            else SetCloaked(_handle, true);
+            _fallback = window.Dispatcher.BeginInvoke(new Action(Release), DispatcherPriority.ApplicationIdle);
+        }
+
+        private void OnSourceInitialized(object? sender, EventArgs args)
+        {
+            window.SourceInitialized -= OnSourceInitialized;
+            if (_finished) return;
+            _handle = new WindowInteropHelper(window).Handle;
+            if (_handle != IntPtr.Zero) SetCloaked(_handle, true);
+        }
+
+        private void OnContentRendered(object? sender, EventArgs args)
+        {
+            window.ContentRendered -= OnContentRendered;
+            if (_finished || _rendering is not null) return;
+            // These are WPF render callbacks, not evidence that DWM presented the content.
+            _rendering = (_, _) => { if (++_frames >= 2) Release(); };
+            CompositionTarget.Rendering += _rendering;
+        }
+
+        private void OnClosed(object? sender, EventArgs args) => Cancel();
+        private void OnVisibilityChanged(object sender, DependencyPropertyChangedEventArgs args)
+        {
+            if (args.NewValue is false) Cancel();
+        }
+
+        private void Release()
+        {
+            if (_finished) return;
+            if (!(effects?.IsVisible() ?? window.IsVisible) || _handle == IntPtr.Zero
+                || new WindowInteropHelper(window).Handle != _handle
+                || !Preparations.TryGetValue(window, out var current) || !ReferenceEquals(current, this) || !MayReveal())
             {
+                Cancel();
                 return;
             }
-
-            released = true;
-
-            if (hwnd != IntPtr.Zero)
-            {
-                NativeMethods.SetWindowCloaked(hwnd, false);
-            }
-
+            var handle = _handle;
+            Cancel();
+            SetCloaked(handle, false);
             afterFirstFrame?.Invoke();
         }
 
-        void OnSourceInitialized(object? sender, EventArgs e)
+        private bool MayReveal()
         {
-            window.SourceInitialized -= OnSourceInitialized;
-            hwnd = new WindowInteropHelper(window).Handle;
-            NativeMethods.SetWindowCloaked(hwnd, true);
+            try { return mayReveal?.Invoke() ?? true; }
+            catch { return false; }
         }
 
-        // The handle can already exist: a window prepared ahead of time calls EnsureHandle so the
-        // HWND creation cost stays off the input path. SourceInitialized has fired by then and
-        // will not fire again, so cloak right here instead of never.
-        var existing = new WindowInteropHelper(window).Handle;
-        if (existing != IntPtr.Zero)
+        private void SetCloaked(IntPtr handle, bool cloaked)
         {
-            hwnd = existing;
-            NativeMethods.SetWindowCloaked(hwnd, true);
-        }
-        else
-        {
-            window.SourceInitialized += OnSourceInitialized;
+            if (effects is null) NativeMethods.SetWindowCloaked(handle, cloaked);
+            else effects.SetCloaked(handle, cloaked);
         }
 
-        void OnContentRendered(object? sender, EventArgs e)
+        internal void Cancel()
         {
+            if (_finished) return;
+            _finished = true;
+            window.Closed -= OnClosed;
+            window.IsVisibleChanged -= OnVisibilityChanged;
             window.ContentRendered -= OnContentRendered;
-
-            // ContentRendered means WPF finished its own render pass, but DWM may not have
-            // presented that frame yet. Uncloaking immediately occasionally exposed the
-            // window's unpainted surface for one frame (measured: right-click menus flashed
-            // light then dark). Wait for two composited frames before revealing the window.
-            var frames = 0;
-            EventHandler? onRendering = null;
-            onRendering = (_, _) =>
-            {
-                if (++frames < 2)
-                {
-                    return;
-                }
-
-                System.Windows.Media.CompositionTarget.Rendering -= onRendering;
-                Release();
-            };
-            System.Windows.Media.CompositionTarget.Rendering += onRendering;
-
-            // If the window never renders (hidden/closed), the idle fallback still releases.
+            window.SourceInitialized -= OnSourceInitialized;
+            if (_rendering is not null) CompositionTarget.Rendering -= _rendering;
+            _rendering = null;
+            if (_fallback?.Status == DispatcherOperationStatus.Pending) _fallback.Abort();
+            _fallback = null;
+            if (Preparations.TryGetValue(window, out var current) && ReferenceEquals(current, this))
+                Preparations.Remove(window);
         }
-
-        window.ContentRendered += OnContentRendered;
-
-        // Fallback for instances that already rendered once (a re-shown settings window):
-        // ContentRendered will not fire again, and the idle turn still runs after layout.
-        _ = window.Dispatcher.BeginInvoke(new Action(Release), DispatcherPriority.ApplicationIdle);
     }
 }

@@ -1,0 +1,319 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+                    xmlns:services="clr-namespace:ClipBar.App.Services">
+    <ResourceDictionary.MergedDictionaries>
+        <ResourceDictionary Source="/Wpf.Ui;component/Resources/DefaultFocusVisualStyle.xaml" />
+        <ResourceDictionary Source="/Wpf.Ui;component/Controls/Button/Button.xaml" />
+    </ResourceDictionary.MergedDictionaries>
+
+    <CornerRadius x:Key="AppWindowCornerRadius">8</CornerRadius>
+    <CornerRadius x:Key="AppControlCornerRadius">6</CornerRadius>
+
+    <Style x:Key="AppKeyboardFocus" TargetType="Control">
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Control">
+                    <Border Margin="-1" CornerRadius="{StaticResource AppControlCornerRadius}"
+                            BorderThickness="1" BorderBrush="{DynamicResource HistoryFocusBrush}">
+                        <Border CornerRadius="5" BorderThickness="1" BorderBrush="{DynamicResource AppSurfaceBrush}" />
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style x:Key="AppWindowFrame" TargetType="Border">
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="{StaticResource AppWindowCornerRadius}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource SurfaceStrokeColorDefaultBrush}" />
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding IsActive, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
+                <Setter Property="BorderBrush" Value="{DynamicResource HistorySelectedBorderBrush}" />
+            </DataTrigger>
+        </Style.Triggers>
+    </Style>
+
+    <Style x:Key="AppWindowHeader" TargetType="Border">
+        <Setter Property="Height" Value="56" />
+        <Setter Property="Padding" Value="16,0" />
+        <Setter Property="Background" Value="Transparent" />
+    </Style>
+    <Style x:Key="AppWindowTitle" TargetType="TextBlock">
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="FontSize" Value="{x:Static services:AppTypography.TitleSize}" />
+        <Setter Property="FontWeight" Value="{x:Static services:AppTypography.SemiBoldWeight}" />
+        <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+    </Style>
+
+    <ControlTemplate x:Key="AppIconButtonTemplate" TargetType="Button">
+        <Border x:Name="Bg" CornerRadius="{StaticResource AppControlCornerRadius}"
+                Background="{TemplateBinding Background}">
+            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+        </Border>
+        <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bg" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="Bg" Property="Background" Value="{DynamicResource SubtleFillColorTertiaryBrush}" />
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="Bg" Property="Background" Value="Transparent" />
+                <Setter Property="Foreground" Value="{DynamicResource TextFillColorDisabledBrush}" />
+                <Setter Property="Cursor" Value="Arrow" />
+            </Trigger>
+        </ControlTemplate.Triggers>
+    </ControlTemplate>
+
+    <Style x:Key="AppWindowCloseButton" TargetType="Button">
+        <Setter Property="Width" Value="32" />
+        <Setter Property="Height" Value="32" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppKeyboardFocus}" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="Template" Value="{StaticResource AppIconButtonTemplate}" />
+    </Style>
+
+    <Style x:Key="AppFormButton" TargetType="Button">
+        <Setter Property="MinHeight" Value="34" />
+        <Setter Property="MinWidth" Value="96" />
+        <Setter Property="Padding" Value="12,6" />
+        <Setter Property="Background" Value="{DynamicResource ControlFillColorDefaultBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource ControlStrokeColorDefaultBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppKeyboardFocus}" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="Bg" Padding="{TemplateBinding Padding}"
+                            CornerRadius="{StaticResource AppControlCornerRadius}"
+                            Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True" />
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                                <Condition Property="IsMouseOver" Value="True" />
+                                <Condition Property="IsEnabled" Value="True" />
+                            </MultiTrigger.Conditions>
+                            <Setter TargetName="Bg" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+                        </MultiTrigger>
+                        <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                                <Condition Property="IsPressed" Value="True" />
+                                <Condition Property="IsEnabled" Value="True" />
+                            </MultiTrigger.Conditions>
+                            <Setter TargetName="Bg" Property="Background" Value="{DynamicResource SubtleFillColorTertiaryBrush}" />
+                        </MultiTrigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+        <Style.Triggers>
+            <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Background" Value="{DynamicResource ControlFillColorSecondaryBrush}" />
+                <Setter Property="BorderBrush" Value="{DynamicResource ControlStrokeColorDefaultBrush}" />
+                <Setter Property="Foreground" Value="{DynamicResource TextFillColorDisabledBrush}" />
+                <Setter Property="Cursor" Value="Arrow" />
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+
+    <!-- WPF-UI 4.3's pressed template can fall back to black even with a white
+         PressedForeground. Keep the label on the same palette as its actual fill. -->
+    <Style x:Key="AppActionButton" TargetType="ui:Button" BasedOn="{StaticResource DefaultUiButtonStyle}">
+        <Setter Property="CornerRadius" Value="{StaticResource AppControlCornerRadius}" />
+        <Setter Property="FontSize" Value="{x:Static services:AppTypography.BodySize}" />
+        <Setter Property="FontWeight" Value="{x:Static services:AppTypography.NormalWeight}" />
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppKeyboardFocus}" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Style.Triggers>
+            <Trigger Property="Appearance" Value="Secondary">
+                <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+                <Setter Property="Background" Value="{DynamicResource ControlFillColorDefaultBrush}" />
+                <Setter Property="BorderBrush" Value="{DynamicResource ControlStrokeColorDefaultBrush}" />
+                <Setter Property="MouseOverBackground" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+                <Setter Property="PressedBackground" Value="{DynamicResource SubtleFillColorTertiaryBrush}" />
+            </Trigger>
+            <Trigger Property="Appearance" Value="Transparent">
+                <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+                <Setter Property="MouseOverBackground" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+                <Setter Property="PressedBackground" Value="{DynamicResource SubtleFillColorTertiaryBrush}" />
+            </Trigger>
+            <Trigger Property="Appearance" Value="Primary">
+                <Setter Property="Foreground" Value="{DynamicResource AppPrimaryForegroundBrush}" />
+                <Setter Property="Background" Value="{DynamicResource AppPrimaryBackgroundBrush}" />
+                <Setter Property="BorderBrush" Value="{DynamicResource AppPrimaryBackgroundBrush}" />
+                <Setter Property="MouseOverBackground" Value="{DynamicResource AppPrimaryHoverBrush}" />
+                <Setter Property="MouseOverBorderBrush" Value="{DynamicResource AppPrimaryHoverBorderBrush}" />
+                <Setter Property="PressedBackground" Value="{DynamicResource AppPrimaryPressedBrush}" />
+                <Setter Property="PressedBorderBrush" Value="{DynamicResource AppPrimaryPressedBrush}" />
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Foreground" Value="{DynamicResource TextFillColorDisabledBrush}" />
+                <Setter Property="Background" Value="{DynamicResource ControlFillColorSecondaryBrush}" />
+                <Setter Property="MouseOverBackground" Value="{DynamicResource ControlFillColorSecondaryBrush}" />
+                <Setter Property="PressedBackground" Value="{DynamicResource ControlFillColorSecondaryBrush}" />
+                <Setter Property="Cursor" Value="Arrow" />
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+
+    <Style x:Key="AppDialogButton" TargetType="ui:Button" BasedOn="{StaticResource AppActionButton}">
+        <Setter Property="MinHeight" Value="34" />
+        <Setter Property="MinWidth" Value="96" />
+        <Setter Property="Padding" Value="12,6" />
+    </Style>
+
+    <Style x:Key="AppDestructiveDialogButton" TargetType="ui:Button" BasedOn="{StaticResource AppDialogButton}">
+        <Style.Triggers>
+            <Trigger Property="IsEnabled" Value="True">
+                <Setter Property="Foreground" Value="{DynamicResource DestructiveActionForegroundBrush}" />
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+
+    <Style x:Key="AppDestructiveFormButton" TargetType="Button" BasedOn="{StaticResource AppFormButton}">
+        <Setter Property="Foreground" Value="{DynamicResource DestructiveActionForegroundBrush}" />
+    </Style>
+
+    <!-- Explicit opt-in: do not replace WPF-UI's implicit control templates. The hit
+         slot is always 12 DIP and the drawn thumb is always 6 DIP, on either axis. -->
+    <Style x:Key="AppScrollBar" TargetType="ScrollBar">
+        <Setter Property="Width" Value="12" />
+        <Setter Property="MinWidth" Value="12" />
+        <Setter Property="MaxWidth" Value="12" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Focusable" Value="False" />
+        <Setter Property="IsTabStop" Value="False" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ScrollBar">
+                    <Grid Background="{TemplateBinding Background}">
+                        <Track x:Name="PART_Track" IsDirectionReversed="True"
+                               Orientation="{TemplateBinding Orientation}"
+                               Minimum="{TemplateBinding Minimum}" Maximum="{TemplateBinding Maximum}"
+                               Value="{TemplateBinding Value}" ViewportSize="{TemplateBinding ViewportSize}">
+                            <Track.DecreaseRepeatButton>
+                                <RepeatButton x:Name="PageBefore" Command="ScrollBar.PageUpCommand"
+                                              Opacity="0" Focusable="False" IsTabStop="False" />
+                            </Track.DecreaseRepeatButton>
+                            <Track.Thumb>
+                                <Thumb>
+                                    <Thumb.Template>
+                                        <ControlTemplate TargetType="Thumb">
+                                            <Grid Background="Transparent">
+                                                <Border x:Name="ThumbBody" Margin="6,0,0,0" CornerRadius="3"
+                                                        Background="{DynamicResource TextFillColorSecondaryBrush}" />
+                                            </Grid>
+                                            <ControlTemplate.Triggers>
+                                                <DataTrigger Binding="{Binding Orientation, RelativeSource={RelativeSource AncestorType=ScrollBar}}" Value="Horizontal">
+                                                    <Setter TargetName="ThumbBody" Property="Margin" Value="0,6,0,0" />
+                                                </DataTrigger>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="ThumbBody" Property="Background" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+                                                </Trigger>
+                                                <Trigger Property="IsDragging" Value="True">
+                                                    <Setter TargetName="ThumbBody" Property="Background" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </Thumb.Template>
+                                </Thumb>
+                            </Track.Thumb>
+                            <Track.IncreaseRepeatButton>
+                                <RepeatButton x:Name="PageAfter" Command="ScrollBar.PageDownCommand"
+                                              Opacity="0" Focusable="False" IsTabStop="False" />
+                            </Track.IncreaseRepeatButton>
+                        </Track>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="Orientation" Value="Horizontal">
+                            <Setter TargetName="PART_Track" Property="IsDirectionReversed" Value="False" />
+                            <Setter TargetName="PageBefore" Property="Command" Value="ScrollBar.PageLeftCommand" />
+                            <Setter TargetName="PageAfter" Property="Command" Value="ScrollBar.PageRightCommand" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+        <Style.Triggers>
+            <Trigger Property="Orientation" Value="Horizontal">
+                <Setter Property="Width" Value="Auto" />
+                <Setter Property="MinWidth" Value="0" />
+                <Setter Property="MaxWidth" Value="Infinity" />
+                <Setter Property="Height" Value="12" />
+                <Setter Property="MinHeight" Value="12" />
+                <Setter Property="MaxHeight" Value="12" />
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+
+    <!-- Auto/Visible reserve a slot even when the computed bar is collapsed. Hidden/
+         Disabled reserve none. Keep standard parts and ScrollInfo routing so lists can
+         opt in without an outer ScrollViewer or loss of virtualization/UIA/input. -->
+    <Style x:Key="AppGutterScrollViewer" TargetType="ScrollViewer">
+        <Setter Property="services:GutterWheelRouting.IsEnabled" Value="True" />
+        <Setter Property="VerticalScrollBarVisibility" Value="Auto" />
+        <Setter Property="HorizontalScrollBarVisibility" Value="Disabled" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ScrollViewer">
+                    <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition x:Name="VerticalGutter" Width="12" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="*" />
+                                <RowDefinition x:Name="HorizontalGutter" Height="12" />
+                            </Grid.RowDefinitions>
+                            <ScrollContentPresenter x:Name="PART_ScrollContentPresenter"
+                                                    ClipToBounds="True" Margin="{TemplateBinding Padding}"
+                                                    CanContentScroll="{TemplateBinding CanContentScroll}"
+                                                    Content="{TemplateBinding Content}"
+                                                    ContentTemplate="{TemplateBinding ContentTemplate}"
+                                                    ContentTemplateSelector="{TemplateBinding ContentTemplateSelector}" />
+                            <ScrollBar x:Name="PART_VerticalScrollBar" Grid.Column="1"
+                                       Style="{StaticResource AppScrollBar}" Orientation="Vertical"
+                                       Minimum="0" Maximum="{TemplateBinding ScrollableHeight}"
+                                       Value="{Binding VerticalOffset, RelativeSource={RelativeSource TemplatedParent}, Mode=OneWay}"
+                                       ViewportSize="{TemplateBinding ViewportHeight}"
+                                       Visibility="{TemplateBinding ComputedVerticalScrollBarVisibility}" />
+                            <ScrollBar x:Name="PART_HorizontalScrollBar" Grid.Row="1"
+                                       Style="{StaticResource AppScrollBar}" Orientation="Horizontal"
+                                       Minimum="0" Maximum="{TemplateBinding ScrollableWidth}"
+                                       Value="{Binding HorizontalOffset, RelativeSource={RelativeSource TemplatedParent}, Mode=OneWay}"
+                                       ViewportSize="{TemplateBinding ViewportWidth}"
+                                       Visibility="{TemplateBinding ComputedHorizontalScrollBarVisibility}" />
+                        </Grid>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="VerticalScrollBarVisibility" Value="Hidden">
+                            <Setter TargetName="VerticalGutter" Property="Width" Value="0" />
+                        </Trigger>
+                        <Trigger Property="VerticalScrollBarVisibility" Value="Disabled">
+                            <Setter TargetName="VerticalGutter" Property="Width" Value="0" />
+                        </Trigger>
+                        <Trigger Property="HorizontalScrollBarVisibility" Value="Hidden">
+                            <Setter TargetName="HorizontalGutter" Property="Height" Value="0" />
+                        </Trigger>
+                        <Trigger Property="HorizontalScrollBarVisibility" Value="Disabled">
+                            <Setter TargetName="HorizontalGutter" Property="Height" Value="0" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+</ResourceDictionary>

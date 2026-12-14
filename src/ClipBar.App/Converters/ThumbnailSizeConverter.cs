@@ -8,7 +8,8 @@ namespace ClipBar.App.Converters;
 /// Returns the preview's width or height so that one image pixel covers one device pixel
 /// (a WPF bitmap's natural size is DIP at 96 DPI, so at 125%/200% scaling it would be stretched
 /// and blurred), then shrinks it to fit, keeping the aspect ratio. Images are never upscaled.
-/// Values: bitmap, DPI scale, card content width, list height, preview mode.
+/// Values: bitmap, DPI scale, card content width, list height, preview mode; optional requested
+/// pixel width/height reserve the preview box only while the bitmap is pending.
 /// Parameter selects "Width" or "Height".
 /// </summary>
 public sealed class ThumbnailSizeConverter : IMultiValueConverter
@@ -32,7 +33,20 @@ public sealed class ThumbnailSizeConverter : IMultiValueConverter
 
     public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture)
     {
-        if (values.Length < 4 || values[0] is not BitmapSource bitmap || bitmap.PixelWidth <= 0 || bitmap.PixelHeight <= 0)
+        var bitmap = values.Length > 0 ? values[0] as BitmapSource : null;
+        var pixelWidth = bitmap?.PixelWidth ?? 0;
+        var pixelHeight = bitmap?.PixelHeight ?? 0;
+        // Use the row's current decode plan, not an auto-sized placeholder or the global cap.
+        // The published bitmap remains authoritative, including native decoder rounding.
+        if (bitmap is null && values.Length > 6 && values[5] is int requestWidth && requestWidth > 0
+            && values[6] is int requestHeight && requestHeight > 0
+            && values[2] is double pendingWidth && double.IsFinite(pendingWidth) && pendingWidth > 0
+            && values[3] is double pendingHeight && double.IsFinite(pendingHeight) && pendingHeight > 0)
+        {
+            pixelWidth = requestWidth;
+            pixelHeight = requestHeight;
+        }
+        if (values.Length < 4 || pixelWidth <= 0 || pixelHeight <= 0)
         {
             return double.NaN;
         }
@@ -43,8 +57,8 @@ public sealed class ThumbnailSizeConverter : IMultiValueConverter
             scale = 1.0;
         }
 
-        var width = bitmap.PixelWidth / scale;
-        var height = bitmap.PixelHeight / scale;
+        var width = pixelWidth / scale;
+        var height = pixelHeight / scale;
 
         var contentWidth = ToLength(values[2], 0);
         var listHeight = ToLength(values[3], 0);
@@ -67,7 +81,7 @@ public sealed class ThumbnailSizeConverter : IMultiValueConverter
         }
         else if (contentWidth > 0 && listHeight > 0)
         {
-            var capWidth = Math.Max(Floor, contentWidth * WidthFraction);
+            var capWidth = contentWidth * WidthFraction;
             var capHeight = Math.Max(Floor, listHeight * HeightFraction);
             var factor = Math.Min(1.0, Math.Min(capWidth / width, capHeight / height));
             width *= factor;

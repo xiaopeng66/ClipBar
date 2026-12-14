@@ -2,6 +2,7 @@
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Interop;
+using System.Windows.Threading;
 using ClipBar.App.Platform;
 using ClipBar.App.Services;
 
@@ -16,14 +17,28 @@ public partial class FloatingActionBarWindow : Window
 {
     private const double ScreenMargin = 6;
 
+    private readonly Func<FrameworkElement, bool> _pointerInside;
     private bool _expanded;
     private bool _closing;
+    private MouseClickState _mouseClick;
+    private long _mouseDownAtMs;
+    private DispatcherOperation? _expireMouseClick;
 
-    public FloatingActionBarWindow()
+    internal Func<long> InputMilliseconds { get; set; } = static () => Environment.TickCount64;
+    internal long? RequestMouseDownAtMs { get; private set; }
+
+    public FloatingActionBarWindow() : this(PointerInside.Element) { }
+
+    internal FloatingActionBarWindow(Func<FrameworkElement, bool> pointerInside)
     {
+        _pointerInside = pointerInside;
         InitializeComponent();
         SourceInitialized += (_, _) => ApplyToolWindowStyle();
-        Closed += (_, _) => _closing = true;
+        Closed += (_, _) =>
+        {
+            _closing = true;
+            ClearMouseClick();
+        };
     }
 
     /// <summary>Raised when the user wants the clipboard list (hover dwell or click).</summary>
@@ -93,6 +108,8 @@ public partial class FloatingActionBarWindow : Window
         // DPI boundary made it scale that size again (60 px became 48 DIP at 125%, then 96 px at
         // 200%). The DIP Width/Height from XAML stay authoritative; only the position is forced.
         var hwnd = new WindowInteropHelper(this).EnsureHandle();
+        // Handle creation/positioning can dispatch messages; a canceled hold must not reveal.
+        if (_closing) return;
         NativeMethods.SetWindowPos(
             hwnd,
             IntPtr.Zero,
@@ -101,21 +118,26 @@ public partial class FloatingActionBarWindow : Window
             0,
             0,
             NativeMethods.SwpNoSize | NativeMethods.SwpNoZOrder | NativeMethods.SwpNoActivate);
+        if (_closing) return;
 
         Topmost = true;
         ShowActivated = false;
         FlashFreeShow.Prepare(this);
-        Show();
+        if (!_closing) Show();
     }
 
-    private void RequestClipboard()
-    {
-        if (_closing)
-        {
-            return;
-        }
+    private void RequestClipboard() => RaiseClipboardRequested(null);
 
-        ClipboardRequested?.Invoke(this);
+    private void RaiseClipboardRequested(long? mouseDownAtMs)
+    {
+        if (_closing) return;
+
+        // Only the matching button Click carries its press. A keyboard invocation can
+        // arrive while the button still has capture, even inside another request.
+        var previous = RequestMouseDownAtMs;
+        RequestMouseDownAtMs = mouseDownAtMs;
+        try { ClipboardRequested?.Invoke(this); }
+        finally { RequestMouseDownAtMs = previous; }
     }
 
     /// <summary>True when the pointer is over the clipboard button (polled by the coordinator).</summary>
@@ -147,16 +169,54 @@ public partial class FloatingActionBarWindow : Window
         }
     }
 
-    private void ClipboardButton_Click(object sender, RoutedEventArgs e)
+    private enum MouseClickState { None, Pressed, Canceled }
+
+    private void ClipboardButton_PreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
-        // Same rule as the list rows: pressing the logo, dragging off it and releasing is not a
-        // click, so it must not open the list.
-        if (!PointerInside.Element(ClipboardButton))
+        ClearMouseClick();
+        _mouseDownAtMs = InputMilliseconds();
+        _mouseClick = MouseClickState.Pressed;
+    }
+
+    private void ClipboardButton_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (_mouseClick != MouseClickState.Pressed || !ReferenceEquals(e.OriginalSource, ClipboardButton))
         {
             return;
         }
 
-        RequestClipboard();
+        // ButtonBase may release capture before raising Click. Preserve the result for that
+        // event, but do not let an abandoned mouse press affect later keyboard/UIA input.
+        if (!_pointerInside(ClipboardButton))
+        {
+            _mouseClick = MouseClickState.Canceled;
+        }
+
+        _expireMouseClick ??= Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+        {
+            _expireMouseClick = null;
+            ClearMouseClick();
+        }));
+    }
+
+    private void ClipboardButton_Click(object sender, RoutedEventArgs e)
+    {
+        var mouseClick = _mouseClick;
+        ClearMouseClick();
+        if (mouseClick == MouseClickState.Canceled
+            || (mouseClick == MouseClickState.Pressed && !_pointerInside(ClipboardButton)))
+        {
+            return;
+        }
+
+        RaiseClipboardRequested(mouseClick == MouseClickState.Pressed ? _mouseDownAtMs : null);
+    }
+
+    private void ClearMouseClick()
+    {
+        _mouseClick = MouseClickState.None;
+        _expireMouseClick?.Abort();
+        _expireMouseClick = null;
     }
 
     /// <summary>The monitor's work area in physical pixels, matching GetCursorPos and SetWindowPos.</summary>
@@ -217,6 +277,11 @@ public partial class FloatingActionBarWindow : Window
         if (e.Key == Key.Escape)
         {
             Close();
+            e.Handled = true;
+        }
+        else if (ClipboardButton.IsKeyboardFocused && (e.Key is Key.Enter or Key.Space))
+        {
+            RequestClipboard();
             e.Handled = true;
         }
     }

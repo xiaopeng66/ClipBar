@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
@@ -42,6 +43,15 @@ public static class TextHighlighter
 
     /// <summary>Splits <paramref name="text"/> into alternating non-match/match segments.</summary>
     public static IReadOnlyList<(string Text, bool Match)> Split(string? text, string? term)
+        => Split(text, term, CultureInfo.CurrentCulture.CompareInfo);
+
+    /// <summary>
+    /// Culture-aware split with an injectable comparer for tests. The matched span is measured in
+    /// the same comparison, not assumed to equal the needle's UTF-16 length: linguistic matches
+    /// can expand or shrink (e.g. ß ↔ ss), and slicing a fixed length used to run past the string
+    /// (F-004).
+    /// </summary>
+    internal static IReadOnlyList<(string Text, bool Match)> Split(string? text, string? term, CompareInfo comparer)
     {
         if (string.IsNullOrEmpty(text))
         {
@@ -58,7 +68,7 @@ public static class TextHighlighter
         var index = 0;
         while (index < text.Length)
         {
-            var hit = text.IndexOf(needle, index, StringComparison.CurrentCultureIgnoreCase);
+            var hit = comparer.IndexOf(text, needle, index, text.Length - index, CompareOptions.IgnoreCase);
             if (hit < 0)
             {
                 result.Add((text[index..], false));
@@ -70,15 +80,38 @@ public static class TextHighlighter
                 result.Add((text[index..hit], false));
             }
 
-            result.Add((text.Substring(hit, needle.Length), true));
-            index = hit + needle.Length;
+            var matchLength = MatchLength(comparer, text, hit, needle);
+            result.Add((text.Substring(hit, matchLength), true));
+            index = hit + matchLength;
         }
 
         return result;
     }
 
+    /// <summary>Shortest span at <paramref name="start"/> that equals <paramref name="needle"/> under the same options.</summary>
+    private static int MatchLength(CompareInfo comparer, string text, int start, string needle)
+    {
+        for (var length = 1; start + length <= text.Length; length++)
+        {
+            if (comparer.Compare(text, start, length, needle, 0, needle.Length, CompareOptions.IgnoreCase) == 0)
+            {
+                return length;
+            }
+        }
+
+        return Math.Min(needle.Length, text.Length - start);
+    }
+
     private static void Apply(TextBlock block, string? source, string? term)
     {
+        if (string.IsNullOrWhiteSpace(term))
+        {
+            // Most recycled rows have no active search term. Keep their title on TextBlock's
+            // plain-text path instead of allocating a Run and InlineCollection per rebind.
+            block.Text = source ?? string.Empty;
+            return;
+        }
+
         var segments = Split(source, term);
         block.Inlines.Clear();
         if (segments.Count == 0)
@@ -89,10 +122,12 @@ public static class TextHighlighter
         var brush = HighlightBrush();
         foreach (var (text, match) in segments)
         {
-            var run = new Run(text);
+            var run = new Run(text)
+            {
+                FontWeight = match ? AppTypography.SemiBoldWeight : AppTypography.NormalWeight,
+            };
             if (match)
             {
-                run.FontWeight = FontWeights.SemiBold;
                 run.Background = brush;
             }
 

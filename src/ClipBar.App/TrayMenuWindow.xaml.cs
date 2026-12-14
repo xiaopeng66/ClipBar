@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Interop;
 using System.Windows.Media;
 using ClipBar.App.Platform;
@@ -35,6 +36,9 @@ public partial class TrayMenuWindow : Window
     /// </summary>
     public bool FocusFirstRowOnShow { get; set; }
 
+    /// <summary>Optional request-lifetime check before delayed menu activation.</summary>
+    public Func<bool>? CanActivateOnShow { get; set; }
+
     /// <summary>
     /// Mouse-opened menus never take activation: the panel stays the active window, so its
     /// DWM frame/shadow never changes. The menu still receives mouse input; keyboard-invoked
@@ -57,6 +61,29 @@ public partial class TrayMenuWindow : Window
     /// <summary>True once the window started closing; a queued ShowAt must not resurrect it.</summary>
     public bool IsClosingOrClosed => _closing;
 
+    /// <summary>Vetoes both implicit and explicit owner activation on close.</summary>
+    public bool PreventOwnerActivationOnClose { get; set; }
+
+    internal Func<bool>? CanActivateOwnerOnClose { get; set; }
+
+    public bool ClosedByOutsideClick { get; private set; }
+    public bool ClosedOutside => ClosedByOutsideClick || ClosedByDeactivation;
+
+    internal void CloseWithoutOwnerActivation()
+    {
+        if (!_closing)
+        {
+            PreventOwnerActivationOnClose = true;
+            Close();
+        }
+    }
+
+    internal void CloseFromOutsideClick()
+    {
+        ClosedByOutsideClick = true;
+        CloseWithoutOwnerActivation();
+    }
+
     private TrayMenuWindow()
     {
         InitializeComponent();
@@ -72,6 +99,12 @@ public partial class TrayMenuWindow : Window
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
     {
         _closing = true;
+        PreventOwnerActivationOnClose = PreventOwnerActivationOnClose || CanActivateOwnerOnClose?.Invoke() == false;
+        if (PanelDismissPolicy.ShouldDetachMenuOwner(PreventOwnerActivationOnClose, ClosedOutside))
+        {
+            Owner = null;
+        }
+
         base.OnClosing(e);
     }
 
@@ -116,59 +149,42 @@ public partial class TrayMenuWindow : Window
                 continue;
             }
 
-            System.Windows.Controls.TextBlock label;
-            object content;
+            var label = new System.Windows.Controls.TextBlock
+            {
+                Text = entry.Header,
+                FontSize = AppTypography.BodySize,
+                FontWeight = entry.Bold ? AppTypography.SemiBoldWeight : AppTypography.NormalWeight,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                TextWrapping = TextWrapping.NoWrap,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            // A finite star column, not a horizontal StackPanel, measures the label at
+            // the width actually left after icon/padding/gutter on narrow monitors.
+            var content = new Grid();
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(anyIcon ? 24 : 0) });
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             if (entry.Icon is { } icon)
             {
-                label = new System.Windows.Controls.TextBlock
-                {
-                    Text = entry.Header,
-                    FontSize = 12,
-                    FontWeight = entry.Bold ? FontWeights.SemiBold : FontWeights.Normal,
-                    Foreground = ThemeBrushes.Resolve("TextFillColorPrimaryBrush", ThemeBrushes.PrimaryText),
-                };
-                if (width <= 0)
-                {
-                    label.MaxWidth = 260;
-                    label.TextTrimming = TextTrimming.CharacterEllipsis;
-                    label.TextWrapping = TextWrapping.NoWrap;
-                }
-
-                content = new StackPanel { Orientation = Orientation.Horizontal };
-                ((StackPanel)content).Children.Add(icon);
-                ((StackPanel)content).Children.Add(label);
+                var iconSlot = new Border { ClipToBounds = true, Child = icon, HorizontalAlignment = HorizontalAlignment.Left };
+                content.Children.Add(iconSlot);
             }
-            else
+            Grid.SetColumn(label, 1);
+            content.Children.Add(label);
+
+            // Labels follow the row's state foreground, including the paired high-contrast
+            // highlight text; a once-resolved brush would remain the normal text color.
+            label.SetBinding(System.Windows.Controls.TextBlock.ForegroundProperty, new Binding(nameof(Control.Foreground))
             {
-                label = new System.Windows.Controls.TextBlock
+                RelativeSource = new RelativeSource(RelativeSourceMode.FindAncestor, typeof(System.Windows.Controls.Button), 1),
+            });
+            // Monochrome glyphs need the same paired highlight foreground; leave image icons alone.
+            if (entry.Icon is SymbolIcon symbolIcon)
+            {
+                symbolIcon.SetBinding(SymbolIcon.ForegroundProperty, new Binding(nameof(Control.Foreground))
                 {
-                    Text = entry.Header,
-                    FontSize = 12,
-                    FontWeight = entry.Bold ? FontWeights.SemiBold : FontWeights.Normal,
-                    Foreground = ThemeBrushes.Resolve("TextFillColorPrimaryBrush", ThemeBrushes.PrimaryText),
-                };
-                if (width <= 0)
-                {
-                    label.MaxWidth = 260;
-                    label.TextTrimming = TextTrimming.CharacterEllipsis;
-                    label.TextWrapping = TextWrapping.NoWrap;
-                }
-
-                if (anyIcon)
-                {
-                    // Same 16 DIP icon slot + 8 DIP gap the icon rows use.
-                    var spacer = new System.Windows.Controls.Border { Width = 24 };
-                    var rowPanel = new StackPanel { Orientation = Orientation.Horizontal };
-                    rowPanel.Children.Add(spacer);
-                    rowPanel.Children.Add(label);
-                    content = rowPanel;
-                }
-                else
-                {
-                    content = label;
-                }
+                    RelativeSource = new RelativeSource(RelativeSourceMode.FindAncestor, typeof(System.Windows.Controls.Button), 1),
+                });
             }
-
             var item = new System.Windows.Controls.Button
             {
                 // TryFindResource instead of the indexer: a miss yields null and the button falls
@@ -176,18 +192,25 @@ public partial class TrayMenuWindow : Window
                 Style = window.TryFindResource("TrayMenuItem") as Style,
                 Content = content,
                 // An entry without an action (the "no actions fit" placeholder) is disabled.
-                IsEnabled = entry.Action is not null,
+                IsEnabled = entry.Action is not null || entry.PrepareAction is not null,
             };
-            // Icon rows carry a StackPanel, whose content does not propagate a UIA name — screen
-            // readers (and every UIA client) saw an empty row. Name it explicitly (attached
-            // properties cannot be set in an object initializer).
+            // The finite content Grid does not propagate its label as a UIA name.
+            // Keep the full untrimmed name explicit for screen readers and UIA clients.
             System.Windows.Automation.AutomationProperties.SetName(item, entry.Header);
 
             var handler = entry.Action;
+            var prepare = entry.PrepareAction;
             item.Click += (_, _) =>
             {
+                if (window.IsClosingOrClosed)
+                {
+                    return;
+                }
+
+                var invoke = prepare?.Invoke() ?? handler;
+                if (window.IsClosingOrClosed) return;
                 window.Close();
-                handler?.Invoke();
+                invoke?.Invoke();
             };
             window.MenuPanel.Children.Add(item);
         }
@@ -201,6 +224,11 @@ public partial class TrayMenuWindow : Window
     /// <param name="aboveCursor">Tray menus open above the cursor; a row context menu opens below-right.</param>
     public void ShowAt(int cursorX, int cursorY, bool aboveCursor = true)
     {
+        if (_closing)
+        {
+            return;
+        }
+
         var monitor = NativeMethods.MonitorFromPoint(
             new NativeMethods.Point(cursorX, cursorY),
             NativeMethods.MonitorDefaultToNearest);
@@ -229,10 +257,52 @@ public partial class TrayMenuWindow : Window
         left = Math.Clamp(left, work.Left + marginX, Math.Max(work.Left + marginX, work.Right - width - marginX));
         top = Math.Clamp(top, work.Top + marginY, Math.Max(work.Top + marginY, work.Bottom - height - marginY));
 
-        // Mouse-opened menus must not show any row as "current": with focusable rows, WPF
-        // focuses the first one when the window activates, which painted a focus ring the user
-        // never asked for. Keyboard-invoked menus keep focusable rows so the first one can be
-        // focused and announced.
+        ShowPositioned(left, top);
+    }
+
+    /// <summary>
+    /// Shows a footer source/collection menu relative to the entire button rectangle in
+    /// physical screen pixels. Unlike ShowAt, only this entry uses the eight-row limit.
+    /// </summary>
+    public void ShowForButton(Rect buttonScreenRect)
+    {
+        if (_closing || buttonScreenRect.IsEmpty || !double.IsFinite(buttonScreenRect.X)
+            || !double.IsFinite(buttonScreenRect.Y) || !double.IsFinite(buttonScreenRect.Width)
+            || !double.IsFinite(buttonScreenRect.Height)) return;
+        var monitor = NativeMethods.MonitorFromPoint(new NativeMethods.Point(
+            (int)Math.Round(buttonScreenRect.Left + buttonScreenRect.Width / 2),
+            (int)Math.Round(buttonScreenRect.Top + buttonScreenRect.Height / 2)), NativeMethods.MonitorDefaultToNearest);
+        var scale = NativeMethods.MonitorScale(monitor);
+        var workDips = WorkAreaFor(monitor, scale);
+        var workPixels = new Rect(workDips.X * scale, workDips.Y * scale, workDips.Width * scale, workDips.Height * scale);
+        var placement = FitForButton(buttonScreenRect, workPixels, scale);
+        ShowPositioned(placement.Left, placement.Top);
+    }
+
+    /// <summary>Deterministic pre-show layout; inputs are physical pixels, output is WPF DIP.</summary>
+    internal Rect FitForButton(Rect buttonScreenRect, Rect workPixels, double scale)
+    {
+        scale = double.IsFinite(scale) && scale > 0 ? scale : 1;
+        var work = new Rect(workPixels.X / scale, workPixels.Y / scale, workPixels.Width / scale, workPixels.Height / scale);
+        var button = new Rect(buttonScreenRect.X / scale, buttonScreenRect.Y / scale,
+            buttonScreenRect.Width / scale, buttonScreenRect.Height / scale);
+        FitToWorkArea(work.Width, work.Height); // Width first, at the destination monitor's DPI.
+        var marginX = Math.Min(ScreenMargin, Math.Max(0, (work.Width - 1) / 2));
+        var marginY = Math.Min(ScreenMargin, Math.Max(0, (work.Height - 1) / 2));
+        var target = Math.Min(Height, 10 + 8 * 30d); // Border+padding and eight 30-DIP rows.
+        var above = Math.Max(0, Math.Min(work.Height - 2 * marginY, button.Top - ScreenMargin - work.Top - marginY));
+        var below = Math.Max(0, Math.Min(work.Height - 2 * marginY, work.Bottom - marginY - button.Bottom - ScreenMargin));
+        var openAbove = target <= above || (target > below && above >= below);
+        BoundHeightTo(Math.Max(1, Math.Min(target, openAbove ? above : below)));
+        var left = Math.Clamp(button.Right - Width, work.Left + marginX, Math.Max(work.Left + marginX, work.Right - marginX - Width));
+        var top = openAbove ? button.Top - ScreenMargin - Height : button.Bottom + ScreenMargin;
+        top = Math.Clamp(top, work.Top + marginY, Math.Max(work.Top + marginY, work.Bottom - marginY - Height));
+        return new Rect(left, top, Width, Height);
+    }
+
+    private void ShowPositioned(double left, double top)
+    {
+        // Both entry points retain the exact same activation, first-frame and dismissal path.
         foreach (var row in MenuPanel.Children.OfType<System.Windows.Controls.Button>())
         {
             row.Focusable = FocusFirstRowOnShow;
@@ -266,7 +336,7 @@ public partial class TrayMenuWindow : Window
                     if (!_closing)
                     {
                         AppLog.Write("Tray menu closed by outside click");
-                        Close();
+                        CloseFromOutsideClick();
                     }
                 });
         }
@@ -279,6 +349,13 @@ public partial class TrayMenuWindow : Window
     /// </summary>
     private void OnFirstFrameShown()
     {
+        // FlashFreeShow can deliver this after the originating request was invalidated.
+        // Check even while hidden: stale requests must close without WPF owner hand-back.
+        if (!MayCompleteShow() || !IsVisible)
+        {
+            return;
+        }
+
         if (_noActivate)
         {
             // Mouse menu: leave the panel active; the menu works without owning the foreground.
@@ -287,25 +364,81 @@ public partial class TrayMenuWindow : Window
         }
 
         var hwnd = new WindowInteropHelper(this).Handle;
-        if (!ForceForeground())
+        CompleteShowActivation(ForceForeground,
+            () => NativeMethods.GetForegroundWindow() == hwnd,
+            () =>
+            {
+                if (MenuPanel.Children.OfType<System.Windows.Controls.Button>().FirstOrDefault(b => b.IsEnabled) is { } first)
+                {
+                    first.Focus();
+                }
+            });
+    }
+
+    private bool MayCompleteShow()
+    {
+        if (_closing)
         {
-            ForceForeground();
+            return false;
+        }
+
+        var allowed = false;
+        try
+        {
+            allowed = CanActivateOnShow?.Invoke() ?? true;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Menu activation request check", ex);
+        }
+
+        if (!allowed)
+        {
+            CloseWithoutOwnerActivation();
+            return false;
+        }
+
+        // A predicate can run application code and close the menu reentrantly.
+        return !_closing;
+    }
+
+    /// <summary>The shared activation sequence; native effects stay at the caller boundary.</summary>
+    internal void CompleteShowActivation(Func<bool> forceForeground, Func<bool> hasForeground, Action focusFirstRow)
+    {
+        if (!MayCompleteShow())
+        {
+            return;
+        }
+
+        if (!forceForeground())
+        {
+            if (!MayCompleteShow())
+            {
+                return;
+            }
+
+            forceForeground();
+        }
+
+        // Activation can pump native messages and invalidate/close the request reentrantly.
+        // A stale failed activation must not use the ordinary close path and hand back focus.
+        if (!MayCompleteShow())
+        {
+            return;
         }
 
         _interactive = true;
-        var activated = NativeMethods.GetForegroundWindow() == hwnd;
-        if (!activated)
+        if (!hasForeground())
         {
             AppLog.Write("Menu shown but activation failed; closing instead of leaving it inert");
-            Close();
+            CloseWithoutOwnerActivation();
             return;
         }
 
         // Keyboard focus: only menus opened from the keyboard get a highlighted first row.
-        if (FocusFirstRowOnShow
-            && MenuPanel.Children.OfType<System.Windows.Controls.Button>().FirstOrDefault(b => b.IsEnabled) is { } first)
+        if (FocusFirstRowOnShow && MayCompleteShow())
         {
-            first.Focus();
+            focusFirstRow();
         }
     }
 
@@ -471,7 +604,7 @@ public partial class TrayMenuWindow : Window
         if (_interactive && !_closing)
         {
             ClosedByDeactivation = true;
-            Close();
+            CloseWithoutOwnerActivation();
         }
     }
 
@@ -489,6 +622,9 @@ public partial class TrayMenuWindow : Window
 /// <summary>One row of the tray menu; separators carry no action, and so does a disabled placeholder.</summary>
 public sealed record TrayMenuEntry(string Header, Action? Action, bool IsSeparator = false, bool Bold = false, UIElement? Icon = null)
 {
+    // Capture synchronous request evidence before closing without running the command early.
+    internal Func<Action>? PrepareAction { get; init; }
+
     public static TrayMenuEntry Separator() => new(string.Empty, null, IsSeparator: true);
 
     public static TrayMenuEntry Item(string header, Action action, bool bold = false, UIElement? icon = null) =>

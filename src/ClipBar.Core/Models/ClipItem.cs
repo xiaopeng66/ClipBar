@@ -2,7 +2,11 @@ namespace ClipBar.Core.Models;
 
 public sealed class ClipItem
 {
-    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public ClipItem() : this(Guid.NewGuid().ToString("N")) { }
+
+    internal ClipItem(string id) => Id = id;
+
+    public string Id { get; set; }
 
     public ClipKind Kind { get; set; }
 
@@ -10,6 +14,11 @@ public sealed class ClipItem
     public string? Text { get; set; }
 
     public string? Html { get; set; }
+
+    public ClipTruncation Truncation { get; set; }
+
+    public bool IsTruncated => Kind == ClipKind.Text
+        && (Truncation & (ClipTruncation.Text | ClipTruncation.Html)) != ClipTruncation.None;
 
     public string? ImagePath { get; set; }
 
@@ -20,6 +29,13 @@ public sealed class ClipItem
     public string Hash { get; set; } = string.Empty;
 
     public bool IsPinned { get; set; }
+
+    /// <summary>Optional single collection membership; independent of pinning.</summary>
+    public string? CollectionId { get; set; }
+
+    public bool IsFavorite => CollectionId is not null;
+
+    public bool IsProtected => IsPinned || IsFavorite;
 
     public long CreatedAt { get; set; }
 
@@ -52,4 +68,12 @@ public sealed class ClipItem
             };
         }
     }
+}
+
+[Flags]
+public enum ClipTruncation
+{
+    None = 0,
+    Text = 1,
+    Html = 2,
 }

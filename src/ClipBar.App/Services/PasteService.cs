@@ -4,33 +4,19 @@ using System.Windows;
 using System.Windows.Media.Imaging;
 using ClipBar.App.Platform;
 using ClipBar.Core.Models;
-using WindowsInput;
 using System.IO;
 
 namespace ClipBar.App.Services;
 
-/// <summary>What actually happened to the clipboard, so the caller can tell the truth to the user.</summary>
-public enum PasteOutcome
-{
-    /// <summary>Content reached the clipboard and Ctrl+V was sent.</summary>
-    Pasted,
-
-    /// <summary>Content reached the clipboard; the keystroke was withheld (paste disabled or the
-    /// target window refused activation). The user can still press Ctrl+V themselves.</summary>
-    CopiedOnly,
-
-    /// <summary>Nothing reached the clipboard, so no keystroke was sent.</summary>
-    CopyFailed,
-
-    /// <summary>The target or clipboard changed before Ctrl+V, so automatic paste was cancelled.</summary>
-    Cancelled,
-}
-
 public sealed class PasteService
 {
     private readonly Action<TimeSpan, string?> _suppress;
-    private readonly InputSimulator _input = new();
+    private readonly IPasteHandoffEnvironment _handoffEnvironment;
+    private readonly Func<ClipItem, bool, CancellationToken, Task<(bool Written, uint Sequence)>>? _writeClipboard;
+    private readonly Func<ClipItem, uint, CancellationToken, Task> _restoreClipboard;
     private readonly PasteTransactionGate _pasteTransactionGate = new();
+    internal FocusedPasteProof? FocusedPaste { get; }
+    internal FocusedPasteProof? MainFocusedPaste => FocusedPaste;
 
     public PasteService(ClipboardMonitor monitor)
         : this(monitor.Suppress)
@@ -39,8 +25,24 @@ public sealed class PasteService
 
     /// <summary>Seam for tests: the clipboard monitor's suppression is the only thing we need from it.</summary>
     public PasteService(Action<TimeSpan, string?> suppress)
+        : this(suppress, new NativePasteEnvironment())
+    {
+    }
+
+    /// <summary>External seams only: synthetic tests keep the real shared transaction gate.</summary>
+    internal PasteService(Action<TimeSpan, string?> suppress, IPasteHandoffEnvironment handoffEnvironment,
+        Func<ClipItem, bool, CancellationToken, Task<(bool Written, uint Sequence)>>? writeClipboard = null,
+        Func<ClipItem, uint, CancellationToken, Task>? restoreClipboard = null,
+        IFocusedPasteBackend? focusedBackend = null)
     {
         _suppress = suppress;
+        _handoffEnvironment = handoffEnvironment;
+        _writeClipboard = writeClipboard;
+        _restoreClipboard = restoreClipboard ?? RestoreClipboardAsync;
+        if (focusedBackend is null && handoffEnvironment is NativePasteEnvironment)
+            focusedBackend = new NativeFocusedPasteBackend();
+        if (focusedBackend is not null)
+            FocusedPaste = new FocusedPasteProof(handoffEnvironment, focusedBackend);
     }
 
     /// <summary>
@@ -68,28 +70,43 @@ public sealed class PasteService
     }
 
     /// <summary>
-    /// Puts <paramref name="item"/> on the clipboard. Returns false when nothing was written — an
-    /// image whose file has since been trimmed away, an empty file list, or every attempt losing
-    /// the clipboard race. The caller must not paste in that case: a blind Ctrl+V would inject
-    /// whatever the clipboard held *before* (often the password the user copied last).
-    /// </summary>
-    /// <summary>
     /// Whether this write should include the HTML flavour. "Paste as plain text" (A1) and
     /// clips without HTML both skip it, so the target editor receives unformatted text.
     /// </summary>
     public static bool ShouldWriteHtml(ClipItem item, bool plainTextOnly)
         => !plainTextOnly && !string.IsNullOrWhiteSpace(item.Html);
 
-    public async Task<bool> SetClipboardAsync(ClipItem item, bool plainTextOnly = false)
+    /// <summary>
+    /// Puts <paramref name="item"/> on the clipboard. Returns false when nothing was written — an
+    /// image whose file has since been trimmed away, an empty file list, or every attempt losing
+    /// the clipboard race. The caller must not paste in that case: a blind Ctrl+V would inject
+    /// whatever the clipboard held *before* (often the password the user copied last).
+    /// </summary>
+    public async Task<bool> SetClipboardAsync(
+        ClipItem item, bool plainTextOnly = false, CancellationToken cancellationToken = default)
+        => (await SetClipboardWithSequenceAsync(item, plainTextOnly, cancellationToken).ConfigureAwait(true)).Written;
+
+    /// <summary>
+    /// Writes and returns the clipboard sequence observed immediately after our own write. The
+    /// handoff must use that generation: sampling the sequence later let a foreign write in the gap
+    /// be treated as ours, so the second check could not tell its content from this clip (F-046).
+    /// </summary>
+    internal async Task<(bool Written, uint Sequence)> SetClipboardWithSequenceAsync(
+        ClipItem item, bool plainTextOnly = false, CancellationToken cancellationToken = default)
     {
-        // The hash lets the monitor filter our own write out after the window expires while still
-        // capturing a genuine user copy made inside it (G-10).
-        _suppress(TimeSpan.FromMilliseconds(700), item.Hash);
+        var result = await WriteClipboardAsync(item, plainTextOnly, cancellationToken, checkWrite: null).ConfigureAwait(true);
+        return (result.Written, result.Sequence);
+    }
+
+    private async Task<(bool Written, uint Sequence, PasteFailure Refusal)> WriteClipboardAsync(
+        ClipItem item, bool plainTextOnly, CancellationToken cancellationToken, Func<PasteFailure>? checkWrite)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
 
         if (DescribeUncopyable(item, File.Exists) is { } problem)
         {
             AppLog.Write("Paste: " + problem + ", nothing copied");
-            return false;
+            return (false, 0, PasteFailure.None);
         }
 
         // Decode the image once, before the clipboard retry loop. Measured: a damaged, truncated
@@ -105,12 +122,21 @@ public sealed class PasteService
             if (image is null)
             {
                 AppLog.Write("Paste: image file could not be decoded, nothing copied");
-                return false;
+                return (false, 0, PasteFailure.None);
             }
         }
 
+        // The hash lets the monitor filter our own write out after the window expires while still
+        // capturing a genuine user copy made inside it (G-10). Registered only once the item is
+        // known to be copyable: a failed paste used to leave the suppression behind, so the
+        // immediate genuine copy of the same content was dropped (F-053).
+        _suppress(TimeSpan.FromMilliseconds(700), item.Hash);
+
         for (var attempt = 0; attempt < 5; attempt++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (checkWrite?.Invoke() is { } refusal && refusal != PasteFailure.None)
+                return (false, 0, refusal);
             try
             {
                 switch (item.Kind)
@@ -125,14 +151,14 @@ public sealed class PasteService
                         }
 
                         Clipboard.SetDataObject(data, copy: true);
-                        return true;
+                        return (true, NativeMethods.GetClipboardSequenceNumber(), PasteFailure.None);
                     }
                     case ClipKind.Image:
                     {
                         var data = new DataObject();
                         data.SetImage(image!);
                         Clipboard.SetDataObject(data, copy: true);
-                        return true;
+                        return (true, NativeMethods.GetClipboardSequenceNumber(), PasteFailure.None);
                     }
                     case ClipKind.Files:
                     {
@@ -141,7 +167,7 @@ public sealed class PasteService
                         var files = new StringCollection();
                         files.AddRange(item.FilePaths.ToArray());
                         Clipboard.SetFileDropList(files);
-                        return true;
+                        return (true, NativeMethods.GetClipboardSequenceNumber(), PasteFailure.None);
                     }
                 }
             }
@@ -152,11 +178,13 @@ public sealed class PasteService
             {
             }
 
-            await Task.Delay(40).ConfigureAwait(true);
+            await Task.Delay(40, cancellationToken).ConfigureAwait(true);
         }
 
+        if (checkWrite?.Invoke() is { } finalRefusal && finalRefusal != PasteFailure.None)
+            return (false, 0, finalRefusal);
         AppLog.Write("Paste: clipboard stayed locked, gave up after 5 attempts");
-        return false;
+        return (false, 0, PasteFailure.None);
     }
 
     /// <summary>
@@ -183,17 +211,43 @@ public sealed class PasteService
             // The set is wide on purpose: UriFormatException for a malformed path, the two above
             // for a bad file, IOException for a file locked or deleted between the Exists check
             // and the read. Any of them means "this image cannot be put on the clipboard".
-            AppLog.Error("Paste: decode image", ex);
+            // Decoder/IO exceptions can include the clipboard's file path. Log metadata only.
+            AppLog.Write($"Paste: decode image failed, type={ex.GetType().Name}");
             return null;
         }
     }
 
+    /// <summary>Captures through the same external adapter used for handoff validation.</summary>
+    internal PasteTargetIdentity CaptureTarget(IntPtr targetWindow, uint selfProcessId = 0)
+        => PasteTarget.Capture(_handoffEnvironment.Snapshot(targetWindow),
+            selfProcessId == 0 ? (uint)Environment.ProcessId : selfProcessId);
+
+    internal uint ClipboardSequence => _handoffEnvironment.ClipboardSequence;
+    internal PasteWindowSnapshot SnapshotForeground()
+    {
+        var foreground = _handoffEnvironment.ForegroundWindow;
+        var snapshot = _handoffEnvironment.Snapshot(foreground);
+        return snapshot with { IsForeground = snapshot.IsForeground && _handoffEnvironment.ForegroundWindow == foreground };
+    }
+
+    internal Task<PasteOriginEvidence> CaptureOriginAsync(PasteWindowSnapshot origin, Func<bool> isCurrent,
+        CancellationToken token, uint? observedSequence = null)
+        => new PasteOriginCapture(_handoffEnvironment, FocusedPaste).CaptureAsync(origin, (uint)Environment.ProcessId,
+            isCurrent, token, observedSequence);
+
+    internal Task<PasteOriginEvidence> ValidateOriginAsync(PasteOriginEvidence evidence, CancellationToken token,
+        FloatingPasteSender? sender = null, IntPtr selfWindow = default)
+        => new PasteOriginCapture(_handoffEnvironment, FocusedPaste).ValidateAsync(evidence, (uint)Environment.ProcessId,
+            token, sender, selfWindow);
+
+    internal PasteFailure CheckOrigin(PasteOriginEvidence evidence, FloatingPasteSender? sender = null, IntPtr selfWindow = default)
+        => new PasteOriginCapture(_handoffEnvironment, FocusedPaste).Check(evidence, (uint)Environment.ProcessId, sender, selfWindow);
+
     /// <summary>
-    /// Copies the clip to the clipboard and, when <paramref name="paste"/> is true, sends Ctrl+V
-    /// to <paramref name="targetWindow"/>. Calls are serialized across all UI surfaces so one
-    /// selection cannot replace another between its clipboard write and paste keystroke.
+    /// Compatibility entry for the compact/floating surface. Capture the complete identity
+    /// synchronously before the shared transaction queue, at the caller's invocation time.
     /// </summary>
-    public async Task<PasteOutcome> PasteAsync(
+    public Task<PasteOutcome> PasteAsync(
         ClipItem item,
         IntPtr targetWindow,
         bool paste,
@@ -202,126 +256,156 @@ public sealed class PasteService
         bool plainTextOnly = false,
         bool restoreClipboardAfterPaste = false)
     {
-        return await _pasteTransactionGate.RunAsync(() => PasteCoreAsync(
-            item, targetWindow, paste, selfWindow, selfProcessId, plainTextOnly, restoreClipboardAfterPaste))
-            .ConfigureAwait(true);
+        var selfPid = selfProcessId == 0 ? (uint)Environment.ProcessId : selfProcessId;
+        var target = CaptureTarget(targetWindow, selfPid);
+        return PasteAsync(item, target, paste, selfWindow, selfPid, plainTextOnly, restoreClipboardAfterPaste);
+    }
+
+    /// <summary>Copies and pastes only to the immutable identity frozen by the requesting surface.</summary>
+    public Task<PasteOutcome> PasteAsync(
+        ClipItem item,
+        PasteTargetIdentity target,
+        bool paste,
+        IntPtr selfWindow = default,
+        uint selfProcessId = 0,
+        bool plainTextOnly = false,
+        bool restoreClipboardAfterPaste = false,
+        CancellationToken cancellationToken = default,
+        long sessionGeneration = 0,
+        Func<bool>? isSessionCurrent = null,
+        Action<PasteDiagnostic>? diagnostic = null)
+        => RunTransactionAsync(item, target, paste, selfWindow, selfProcessId, plainTextOnly,
+            restoreClipboardAfterPaste, cancellationToken, sessionGeneration, isSessionCurrent, diagnostic);
+
+    internal Task<PasteOutcome> PasteMainAsync(ClipItem item, PasteTargetIdentity target, bool paste,
+        IntPtr selfWindow, uint selfProcessId, bool plainTextOnly, CancellationToken cancellationToken,
+        long sessionGeneration, Func<bool> isSessionCurrent, Func<PasteFailure> checkWrite,
+        PasteFailure unverifiedReason, Action<PasteDiagnostic> diagnostic)
+        => RunTransactionAsync(item, target, paste, selfWindow, selfProcessId, plainTextOnly,
+            false, cancellationToken, sessionGeneration, isSessionCurrent, diagnostic, checkWrite, unverifiedReason);
+
+    internal Task<PasteOutcome> PasteCompactAsync(ClipItem item, PasteTargetIdentity target, IntPtr selfWindow,
+        CancellationToken token, long generation, Func<bool> isCurrent, Func<PasteFailure> checkWrite,
+        PasteFailure unverifiedReason, Action<PasteDiagnostic> diagnostic, FloatingPasteSender? sender = null)
+        => RunTransactionAsync(item, target, true, selfWindow, (uint)Environment.ProcessId, false,
+            true, token, generation, isCurrent, diagnostic, checkWrite, unverifiedReason, sender);
+
+    private async Task<PasteOutcome> RunTransactionAsync(ClipItem item, PasteTargetIdentity target, bool paste,
+        IntPtr selfWindow, uint selfProcessId, bool plainTextOnly, bool restoreClipboardAfterPaste,
+        CancellationToken cancellationToken, long sessionGeneration, Func<bool>? isSessionCurrent,
+        Action<PasteDiagnostic>? diagnostic, Func<PasteFailure>? checkWrite = null,
+        PasteFailure unverifiedReason = PasteFailure.None, FloatingPasteSender? sender = null)
+    {
+        var selfPid = selfProcessId == 0 ? (uint)Environment.ProcessId : selfProcessId;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        void Report(PasteDiagnostic entry)
+        {
+            try { diagnostic?.Invoke(entry with { SessionGeneration = sessionGeneration, ElapsedMilliseconds = clock.ElapsedMilliseconds }); }
+            catch { }
+        }
+        try
+        {
+            return await _pasteTransactionGate.RunAsync(() => PasteCoreAsync(
+                item, target, paste, selfWindow, selfPid, plainTextOnly, restoreClipboardAfterPaste,
+                cancellationToken, isSessionCurrent, Report, checkWrite, unverifiedReason, sender)).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            Report(new(0, PasteStage.Session, PasteFailure.SessionCancelled, 0));
+            return PasteOutcome.Cancelled;
+        }
     }
 
     private async Task<PasteOutcome> PasteCoreAsync(
         ClipItem item,
-        IntPtr targetWindow,
+        PasteTargetIdentity target,
         bool paste,
         IntPtr selfWindow,
         uint selfProcessId,
         bool plainTextOnly,
-        bool restoreClipboardAfterPaste)
+        bool restoreClipboardAfterPaste,
+        CancellationToken cancellationToken,
+        Func<bool>? isSessionCurrent,
+        Action<PasteDiagnostic> diagnostic,
+        Func<PasteFailure>? checkWrite,
+        PasteFailure unverifiedReason, FloatingPasteSender? sender)
     {
-        var watch = System.Diagnostics.Stopwatch.StartNew();
-        if (!await SetClipboardAsync(item, plainTextOnly).ConfigureAwait(true))
+        PasteOutcome RefuseWrite(PasteFailure reason)
         {
-            return PasteOutcome.CopyFailed;
-        }
-        AppLog.Write($"Paste: clipboard written at {watch.ElapsedMilliseconds} ms");
-        var clipboardSequence = NativeMethods.GetClipboardSequenceNumber();
-
-        if (!paste)
-        {
-            return PasteOutcome.CopiedOnly;
-        }
-
-        // Never inject keys into "unknown" (zero) or into our own window: the capture can lose a
-        // race with a focus transition and hold the panel's own hwnd. Both downgrade to a plain
-        // copy the user can paste manually — a blind Ctrl+V would inject the *previous* clipboard
-        // content, which is exactly what F-39 exists to prevent.
-        NativeMethods.GetWindowThreadProcessId(targetWindow, out var targetPid);
-        if (targetWindow == IntPtr.Zero
-            || targetWindow == selfWindow
-            || (selfProcessId != 0 && targetPid == selfProcessId))
-        {
-            AppLog.Write($"Paste: unsafe target (hwnd=0x{targetWindow.ToInt64():X}), copied without Ctrl+V");
-            return PasteOutcome.CopiedOnly;
-        }
-
-        // The clipboard write above can succeed across integrity levels, but SendInput/UIA
-        // cannot: UIPI blocks a normal-integrity process from injecting Ctrl+V into an elevated
-        // one. Keep the copied content and withhold only the keystroke.
-        if (ElevationPolicy.MustWithholdPaste(
-                Elevation.IsWindowElevated(targetWindow),
-                Elevation.IsSelfElevated()))
-        {
-            AppLog.Write("Paste: target is elevated and ClipBar is not; copied without Ctrl+V");
-            return PasteOutcome.CopiedOnly;
-        }
-
-        if (!await TryActivateAsync(targetWindow).ConfigureAwait(true))
-        {
-            AppLog.Write("Paste: target window refused activation, skipped Ctrl+V");
-            return PasteOutcome.CopiedOnly;
-        }
-
-        // Wait for unrelated keys to be released before sending Ctrl+V: a chord fired while a
-        // real key is down can reach the target as a different combination (Ctrl+V+Space in a
-        // media player may toggle something else). Use a bounded 800 ms wait.
-        var keyWaitStart = watch.ElapsedMilliseconds;
-        if (!await WaitForKeyReleaseAsync(NativeMethods.IsAnyOtherKeyDown, Task.Delay).ConfigureAwait(true))
-        {
-            AppLog.Write("Paste: physical keys are still held; copied without Ctrl+V");
-            return PasteOutcome.CopiedOnly;
-        }
-        AppLog.Write($"Paste: key-wait took {watch.ElapsedMilliseconds - keyWaitStart} ms");
-
-        // Give the target a beat to restore its focused child: a popup that was just closed can
-        // leave the window active while its edit control is not yet the focus target, and the
-        // Ctrl+V then lands nowhere (measured with the compact list over a WinForms text box).
-        await Task.Delay(60).ConfigureAwait(true);
-        if (!PasteClipboardPolicy.MaySendPaste(
-                targetWindow,
-                NativeMethods.GetForegroundWindow(),
-                clipboardSequence,
-                NativeMethods.GetClipboardSequenceNumber(),
-                NativeMethods.IsAnyOtherKeyDown()))
-        {
-            AppLog.Write("Paste: foreground, clipboard or physical keys changed before Ctrl+V; paste cancelled");
+            var stage = reason switch
+            {
+                PasteFailure.ClipboardChanged => PasteStage.Clipboard,
+                PasteFailure.ForegroundChanged => PasteStage.Foreground,
+                PasteFailure.TargetChanged => PasteStage.Target,
+                _ => PasteStage.Session,
+            };
+            diagnostic(new(0, stage, reason, 0));
             return PasteOutcome.Cancelled;
         }
 
+        // A request cancelled while queued must not even overwrite the user's clipboard.
+        cancellationToken.ThrowIfCancellationRequested();
+        if (isSessionCurrent is not null && !isSessionCurrent()) return RefuseWrite(PasteFailure.SessionCancelled);
+        if (checkWrite?.Invoke() is { } queuedRefusal && queuedRefusal != PasteFailure.None) return RefuseWrite(queuedRefusal);
+        (bool Written, uint Sequence) written;
         try
         {
-            _input.Keyboard.ModifiedKeyStroke(VirtualKeyCode.CONTROL, VirtualKeyCode.VK_V);
-            AppLog.Write($"Paste: Ctrl+V sent at {watch.ElapsedMilliseconds} ms");
+            if (_writeClipboard is { } fakeWrite)
+                written = await fakeWrite(item, plainTextOnly, cancellationToken).ConfigureAwait(true);
+            else
+            {
+                var result = await WriteClipboardAsync(item, plainTextOnly, cancellationToken, checkWrite).ConfigureAwait(true);
+                if (result.Refusal != PasteFailure.None) return RefuseWrite(result.Refusal);
+                written = (result.Written, result.Sequence);
+            }
         }
-        catch (Exception ex)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch
         {
-            AppLog.Error("Send paste", ex);
+            diagnostic(new(0, PasteStage.Copy, PasteFailure.CopyFailed, 0));
+            return PasteOutcome.CopyFailed;
+        }
+        if (!written.Written)
+        {
+            diagnostic(new(0, PasteStage.Copy, PasteFailure.CopyFailed, 0));
+            return PasteOutcome.CopyFailed;
+        }
+        diagnostic(new(0, PasteStage.Copy, PasteFailure.None, 0));
+
+        cancellationToken.ThrowIfCancellationRequested();
+        // Use the generation observed right after our own write, not a fresh sample: a foreign
+        // write in the gap would otherwise become the baseline and the handoff's equality check
+        // could accept it as this clip (F-046). If something already replaced it, keep the copy
+        // and skip the keystroke rather than pasting unknown content.
+        var clipboardSequence = written.Sequence;
+        if (!paste)
+        {
+            diagnostic(new(0, PasteStage.Copy, PasteFailure.CopyOnlyRequested, 0));
             return PasteOutcome.CopiedOnly;
         }
 
-        // Keep the selected text on the clipboard after the target has had time to consume it.
-        // The delayed restore runs on WPF's STA dispatcher and only if no later clipboard write
-        // replaced this paste's generation.
-        if (restoreClipboardAfterPaste)
+        // The handoff owns sequence validation too: a foreign replacement gets Cancelled,
+        // never a copy-only hint inviting Ctrl+V of somebody else's newer clipboard data.
+        var outcome = await new PasteHandoff(_handoffEnvironment, FocusedPaste, sender).SendAsync(
+            target, clipboardSequence, selfProcessId, selfWindow, cancellationToken,
+            isSessionCurrent: isSessionCurrent, diagnostic: diagnostic, unverifiedReason: unverifiedReason).ConfigureAwait(true);
+
+        if (outcome == PasteOutcome.Pasted && restoreClipboardAfterPaste)
         {
-            _ = RestoreClipboardAsync(item, clipboardSequence);
+            _ = _restoreClipboard(item, clipboardSequence, cancellationToken);
         }
 
-        return PasteOutcome.Pasted;
+        return outcome;
     }
 
-    internal static async Task<bool> WaitForKeyReleaseAsync(Func<bool> anyOtherKeyDown, Func<int, Task> delay)
-    {
-        for (var attempt = 0; attempt < 8 && anyOtherKeyDown(); attempt++)
-        {
-            await delay(100).ConfigureAwait(true);
-        }
-
-        return !anyOtherKeyDown();
-    }
+    internal static Task<bool> WaitForKeyReleaseAsync(Func<bool> anyOtherKeyDown, Func<int, Task> delay)
+        => PasteHandoff.WaitForKeyReleaseAsync(anyOtherKeyDown, delay);
 
     /// <summary>
     /// Keeps the selected plain text available on the clipboard after the paste. Runs the WPF
     /// clipboard call on the STA dispatcher and leaves any newer clipboard generation untouched.
     /// </summary>
-    private async Task RestoreClipboardAsync(ClipItem item, uint pasteSequence)
+    private async Task RestoreClipboardAsync(ClipItem item, uint pasteSequence, CancellationToken cancellationToken)
     {
         if (item.Kind != ClipKind.Text || string.IsNullOrEmpty(item.Text))
         {
@@ -330,7 +414,7 @@ public sealed class PasteService
 
         try
         {
-            await Task.Delay(1200).ConfigureAwait(false);
+            await Task.Delay(1200, cancellationToken).ConfigureAwait(false);
             var dispatcher = Application.Current?.Dispatcher;
             if (dispatcher is null || dispatcher.HasShutdownStarted)
             {
@@ -339,7 +423,8 @@ public sealed class PasteService
 
             await dispatcher.InvokeAsync(() =>
             {
-                if (!PasteClipboardPolicy.MayRestore(pasteSequence, NativeMethods.GetClipboardSequenceNumber()))
+                if (cancellationToken.IsCancellationRequested
+                    || !PasteClipboardPolicy.MayRestore(pasteSequence, NativeMethods.GetClipboardSequenceNumber()))
                 {
                     return;
                 }
@@ -348,66 +433,13 @@ public sealed class PasteService
                 Clipboard.SetText(item.Text);
             }).Task.ConfigureAwait(false);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
         catch (Exception ex)
         {
-            AppLog.Error("Restore clipboard after paste", ex);
+            AppLog.Write($"Restore clipboard after paste failed, type={ex.GetType().Name}");
         }
     }
 
-    /// <summary>
-    /// Brings <paramref name="window"/> to the foreground and confirms it actually got there.
-    /// SetForegroundWindow is refused while another process owns the foreground (the shell's
-    /// foreground lock), which is the common case right after our panel closes; attaching to the
-    /// foreground thread's input queue is the documented way around it.
-    /// </summary>
-    private static async Task<bool> TryActivateAsync(IntPtr window)
-    {
-        for (var attempt = 0; attempt < 5; attempt++)
-        {
-            if (NativeMethods.GetForegroundWindow() == window)
-            {
-                if (attempt > 0)
-                {
-                    AppLog.Write($"Paste: target activated on attempt {attempt + 1}");
-                }
-
-                return true;
-            }
-
-            var foregroundThread = NativeMethods.GetWindowThreadProcessId(NativeMethods.GetForegroundWindow(), out _);
-            var currentThread = NativeMethods.GetCurrentThreadId();
-            var attached = foregroundThread != 0
-                && foregroundThread != currentThread
-                && NativeMethods.AttachThreadInput(currentThread, foregroundThread, true);
-
-            try
-            {
-                NativeMethods.BringWindowToTop(window);
-                NativeMethods.SetForegroundWindow(window);
-            }
-            finally
-            {
-                if (attached)
-                {
-                    NativeMethods.AttachThreadInput(currentThread, foregroundThread, false);
-                }
-            }
-
-            // The window manager applies the switch asynchronously; on a slow box the shell can
-            // still be restoring focus during the early checks (G-09), so the backoff now spans
-            // ~700 ms instead of 210 ms.
-            await Task.Delay(60 + attempt * 40).ConfigureAwait(true);
-            if (NativeMethods.GetForegroundWindow() == window)
-            {
-                if (attempt > 0)
-                {
-                    AppLog.Write($"Paste: target activated on attempt {attempt + 1}");
-                }
-
-                return true;
-            }
-        }
-
-        return false;
-    }
 }
