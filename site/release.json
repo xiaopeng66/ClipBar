@@ -1,33 +1,33 @@
 {
   "schemaVersion": 1,
-  "version": "1.2.0",
-  "tag": "v1.2.0",
-  "sourceCommit": "74edee87b744c98a770eafdd9bc032e5170c19a2",
-  "sourceUrl": "https://github.com/xiaopeng66/ClipBar/tree/74edee87b744c98a770eafdd9bc032e5170c19a2",
+  "version": "1.2.1",
+  "tag": "v1.2.1",
+  "sourceCommit": "74bf47c45db4b191dfd12ec8212dfb6493d351d5",
+  "sourceUrl": "https://github.com/xiaopeng66/ClipBar/tree/74bf47c45db4b191dfd12ec8212dfb6493d351d5",
   "assets": {
     "standard": {
       "name": "ClipBar-win-x64.exe",
-      "bytes": 74216249,
-      "sha256": "3efc98095289f3b64f1a3338aa0590a43dc9bff0a3ca80079ac12519e222f012",
-      "url": "https://github.com/xiaopeng66/ClipBar/releases/download/v1.2.0/ClipBar-win-x64.exe"
+      "bytes": 74209312,
+      "sha256": "9ef155b10b0b2e2c505ef0f2b0e0cbcec6f2ca5c7cc9d8f8965bb41dc6ed3a83",
+      "url": "https://github.com/xiaopeng66/ClipBar/releases/download/v1.2.1/ClipBar-win-x64.exe"
     },
     "lite": {
       "name": "ClipBar-lite-win-x64.exe",
-      "bytes": 10706302,
-      "sha256": "b89c907933edf8ebd4857eb2aa3d0b1eeef9821d4780ec8a50d4e93b37b6f10d",
-      "url": "https://github.com/xiaopeng66/ClipBar/releases/download/v1.2.0/ClipBar-lite-win-x64.exe"
+      "bytes": 10724119,
+      "sha256": "b902f3c2bdf16a5b1c3f43bcd0ae0f34b5685e0228db02cd12b49ffd690c76ce",
+      "url": "https://github.com/xiaopeng66/ClipBar/releases/download/v1.2.1/ClipBar-lite-win-x64.exe"
     },
     "checksums": {
       "name": "SHA256SUMS.txt",
       "bytes": 267,
-      "sha256": "795bd25d6af38da2a74712c15dccde754c0960b03f974f807c482ba36568024d",
-      "url": "https://github.com/xiaopeng66/ClipBar/releases/download/v1.2.0/SHA256SUMS.txt"
+      "sha256": "725f90a3f6ce969e20c33d98293d56fdd1c857b43c27e5f2ab5bd5cf939bbd9a",
+      "url": "https://github.com/xiaopeng66/ClipBar/releases/download/v1.2.1/SHA256SUMS.txt"
     },
     "installer": {
-      "name": "ClipBar-Setup-1.2.0.exe",
-      "bytes": 68998896,
-      "sha256": "533d4995596a9e5f977fe768f9ff538ec97cf9218f8313884f886d24d0286141",
-      "url": "https://github.com/xiaopeng66/ClipBar/releases/download/v1.2.0/ClipBar-Setup-1.2.0.exe"
+      "name": "ClipBar-Setup-1.2.1.exe",
+      "bytes": 68995607,
+      "sha256": "c19d59baf125cee21b21c3619eab46a90842ad2f96837a52cfdf4bae8ebaf23a",
+      "url": "https://github.com/xiaopeng66/ClipBar/releases/download/v1.2.1/ClipBar-Setup-1.2.1.exe"
     }
   }
 }
