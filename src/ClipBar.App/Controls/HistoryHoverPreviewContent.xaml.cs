@@ -28,6 +28,7 @@ public partial class HistoryHoverPreviewContent : UserControl, IDisposable
     private bool _disposed;
 
     internal bool ReserveReadingViewport { get; }
+    internal Func<bool>? ValidatePublication { private get; set; }
     internal event EventHandler? ContentChanged;
 
     public HistoryHoverPreviewContent(ClipItem item) : this(item, ImageAdmissionController.Shared) { }
@@ -60,8 +61,6 @@ public partial class HistoryHoverPreviewContent : UserControl, IDisposable
         DataContext = _item;
     }
 
-    public event EventHandler? CloseRequested;
-
     private void OnSystemParametersChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName != nameof(SystemParameters.HighContrast) || _disposed) return;
@@ -79,6 +78,8 @@ public partial class HistoryHoverPreviewContent : UserControl, IDisposable
     }
 
     internal bool HasInlineBody => !ReserveReadingViewport && _item.Model.Kind != ClipKind.Image;
+
+    internal bool HasReadingSpace => PreviewBody.ActualHeight >= FontSize;
 
     internal bool InlineBarVisible => ContentScroll.ComputedVerticalScrollBarVisibility == Visibility.Visible;
 
@@ -156,12 +157,14 @@ public partial class HistoryHoverPreviewContent : UserControl, IDisposable
 
     internal void SetPreviewViewport(Size size, double scale)
     {
+        if (_disposed) return;
         Width = size.Width;
         Height = size.Height;
         var saved = _item.Model;
         if (saved.Kind != ClipKind.Image || !_item.HasThumbnail || _imageRequest is not null) return;
         Measure(size);
         Arrange(new Rect(size));
+        if (_disposed || _imageRequest is not null) return;
         var body = PreviewBody.RenderSize;
         if (body.Width <= 0 || body.Height <= 0)
         {
@@ -278,6 +281,8 @@ public partial class HistoryHoverPreviewContent : UserControl, IDisposable
         return segments;
     }
 
+    private bool CanPublish() => ValidatePublication?.Invoke() != false && !_disposed;
+
     private async Task PrepareLargeTextAsync(ClipItem saved, CancellationToken cancellationToken)
     {
         try
@@ -286,7 +291,7 @@ public partial class HistoryHoverPreviewContent : UserControl, IDisposable
                 cancellationToken).ConfigureAwait(false);
             await Dispatcher.InvokeAsync(() =>
             {
-                if (_disposed) return;
+                if (!CanPublish()) return;
                 LargeText.ItemsSource = segments;
                 SetStatus(null);
                 ContentChanged?.Invoke(this, EventArgs.Empty);
@@ -295,13 +300,13 @@ public partial class HistoryHoverPreviewContent : UserControl, IDisposable
         catch (OperationCanceledException) { }
         catch (Exception exception)
         {
-            AppLog.Write($"Hover preview text preparation failed: {exception.Message}");
+            AppLog.Error("Hover preview text preparation", exception);
             if (_disposed || Dispatcher.HasShutdownStarted) return;
             try
             {
                 await Dispatcher.InvokeAsync(() =>
                 {
-                    if (!_disposed) SetStatus("Preview.ContentUnavailable");
+                    if (CanPublish()) SetStatus("Preview.ContentUnavailable");
                 }, DispatcherPriority.Background, cancellationToken).Task.ConfigureAwait(false);
             }
             catch (OperationCanceledException) { }
@@ -318,7 +323,11 @@ public partial class HistoryHoverPreviewContent : UserControl, IDisposable
         {
             await Dispatcher.InvokeAsync(() =>
             {
-                if (_disposed || !ReferenceEquals(_imageRequest, request)) return;
+                if (!ReferenceEquals(_imageRequest, request) || !CanPublish())
+                {
+                    request.Dispose();
+                    return;
+                }
                 FullImage.Source = lease?.Bitmap;
                 SetStatus(lease is null ? "Preview.ImageUnavailable" : null);
                 ContentChanged?.Invoke(this, EventArgs.Empty);
@@ -333,16 +342,11 @@ public partial class HistoryHoverPreviewContent : UserControl, IDisposable
         PreviewStatus.Visibility = key is null ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    private void ClosePreview_Click(object sender, RoutedEventArgs e)
-    {
-        e.Handled = true;
-        CloseRequested?.Invoke(this, EventArgs.Empty);
-    }
-
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
+        ValidatePublication = null;
         SystemParameters.StaticPropertyChanged -= OnSystemParametersChanged;
         _textCts?.Cancel();
         _textCts?.Dispose();

@@ -102,6 +102,7 @@ public sealed partial class SqliteClipRepository
                 RetentionPreparationFailureV1.InvalidDraft);
         }
 
+        var establishedNewOperation = false;
         try
         {
             preparationToken.ThrowIfCancellationRequested();
@@ -127,6 +128,7 @@ public sealed partial class SqliteClipRepository
 
                 return new RetentionPrepareResultV1.RecoveryRequired(request.OperationId, request.Draft.DraftDigest);
             }
+            establishedNewOperation = true;
 
             var policy = await ReadRetentionPolicyAsync(connection, transaction, preparationToken).ConfigureAwait(false);
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -197,17 +199,21 @@ public sealed partial class SqliteClipRepository
                 null, null, null, null, null, null);
             return new RetentionPrepareResultV1.Ready(BuildPreview(request.OperationId, prepared, policy));
         }
-        catch (OperationCanceledException) when (preparationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (preparationToken.IsCancellationRequested && establishedNewOperation)
         {
             return new RetentionPrepareResultV1.Rejected(
                 request.OperationId, request.Draft.DraftDigest,
                 RetentionPreparationFailureV1.CancelledBeforeCommit);
         }
-        catch (Exception)
+        catch (Exception) when (establishedNewOperation)
         {
             return new RetentionPrepareResultV1.Rejected(
                 request.OperationId, request.Draft.DraftDigest,
                 RetentionPreparationFailureV1.CandidatePreparationFailed);
+        }
+        catch (Exception)
+        {
+            return new RetentionPrepareResultV1.RecoveryRequired(request.OperationId, request.Draft.DraftDigest);
         }
     }
 
@@ -218,13 +224,11 @@ public sealed partial class SqliteClipRepository
         ArgumentNullException.ThrowIfNull(request);
         if (request.OperationId.Value == Guid.Empty || string.IsNullOrWhiteSpace(request.DraftDigest))
             return NotCommitted(request, RetentionNotCommittedReasonV1.InvalidRequest);
-        if (callerToken.IsCancellationRequested)
-            return NotCommitted(request, RetentionNotCommittedReasonV1.CancelledBeforeCommit);
-
         var commitAttempted = false;
-        var committedRecordObserved = false;
+        var uncommittedRecordObserved = false;
         try
         {
+            callerToken.ThrowIfCancellationRequested();
             await EnsureInitializedAsync(callerToken).ConfigureAwait(false);
             await using var connection = await OpenConnectionAsync(callerToken).ConfigureAwait(false);
             using var transaction = connection.BeginTransaction(deferred: false);
@@ -236,9 +240,9 @@ public sealed partial class SqliteClipRepository
                     request.OperationId, request.DraftDigest, RetentionUnknownReasonV1.OperationConflict);
             if (operation.Status == RetentionOperationStatus.Committed)
             {
-                committedRecordObserved = true;
                 return new RetentionCommitResultV1.Committed(BuildReceipt(request.OperationId, operation));
             }
+            uncommittedRecordObserved = true;
             if (operation.Status == RetentionOperationStatus.Abandoned)
                 return NotCommitted(request, RetentionNotCommittedReasonV1.PreviewAbandoned);
             if (!string.Equals(operation.ConfirmationToken, request.ConfirmationToken, StringComparison.Ordinal))
@@ -322,15 +326,16 @@ public sealed partial class SqliteClipRepository
             };
             return new RetentionCommitResultV1.Committed(receipt);
         }
-        catch (OperationCanceledException) when (callerToken.IsCancellationRequested && !commitAttempted)
+        catch (OperationCanceledException) when (callerToken.IsCancellationRequested && uncommittedRecordObserved && !commitAttempted)
         {
             return NotCommitted(request, RetentionNotCommittedReasonV1.CancelledBeforeCommit);
         }
         catch (Exception)
         {
-            return commitAttempted || committedRecordObserved
+            return commitAttempted || !uncommittedRecordObserved
                 ? new RetentionCommitResultV1.Unknown(
-                    request.OperationId, request.DraftDigest, RetentionUnknownReasonV1.CommitAcknowledgementLost)
+                    request.OperationId, request.DraftDigest, commitAttempted ? RetentionUnknownReasonV1.CommitAcknowledgementLost
+                        : RetentionUnknownReasonV1.VerificationUnavailable)
                 : NotCommitted(request, RetentionNotCommittedReasonV1.StorageFailure);
         }
     }
@@ -398,6 +403,7 @@ public sealed partial class SqliteClipRepository
 
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
             await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
             using var transaction = connection.BeginTransaction(deferred: false);
@@ -419,10 +425,6 @@ public sealed partial class SqliteClipRepository
             }
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return NotCommitted(request, RetentionNotCommittedReasonV1.PreviewAbandoned);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            return NotCommitted(request, RetentionNotCommittedReasonV1.CancelledBeforeCommit);
         }
         catch (Exception)
         {

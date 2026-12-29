@@ -22,7 +22,8 @@ internal sealed record RetentionSettingsSaveResultV1(
     RetentionOperationIdV1 OperationId,
     RetentionSaveStatusV1 Status,
     RetentionCommitReceiptV1? Receipt = null,
-    string? Error = null);
+    string? Error = null,
+    bool CanReviseOtherSettings = false);
 
 // A receipt proves only the capacity transaction; later settings stages cannot roll it back.
 internal sealed class RetentionSettingsSaveCoordinatorV1(
@@ -36,7 +37,36 @@ internal sealed class RetentionSettingsSaveCoordinatorV1(
 {
     private readonly object _gate = new();
     private Operation? _operation;
-    private Task<RetentionSettingsSaveResultV1>? _flight;
+    private (RetentionSettingsSaveRequestV1? InitialCaller, Task<RetentionSettingsSaveResultV1> Task)? _flight;
+
+    internal bool TryReviseOtherSettings(RetentionSettingsSaveRequestV1 request)
+    {
+        lock (_gate)
+        {
+            if (_flight is not null || _operation is not { NextStage: 0, Receipt: not null } operation
+                || operation.Result is not { CanReviseOtherSettings: true } failure)
+                return false;
+
+            var revised = request with { Settings = request.Settings.Clone() };
+            if (!SameCapacity(operation.Request, revised)
+                || revised.Settings.MaxItems != revised.Retention.LastFiniteLimit
+                || revised.Settings.UnlimitedHistory != revised.Retention.Unlimited
+                || operation.Request.Settings.ContentEquals(revised.Settings))
+                return false;
+
+            operation.Request = revised;
+            operation.Result = failure with { CanReviseOtherSettings = false };
+            return true;
+        }
+    }
+
+    private static bool SameCapacity(RetentionSettingsSaveRequestV1 frozen, RetentionSettingsSaveRequestV1 request)
+        => frozen.OperationId == request.OperationId && frozen.Retention == request.Retention
+            && frozen.Settings.MaxItems == request.Settings.MaxItems
+            && frozen.Settings.UnlimitedHistory == request.Settings.UnlimitedHistory;
+
+    private static bool SameSettings(AppSettings frozen, AppSettings settings)
+        => JsonSerializer.Serialize(frozen) == JsonSerializer.Serialize(settings);
 
     public Task<RetentionSettingsSaveResultV1> SaveAsync(
         RetentionSettingsSaveRequestV1 request, CancellationToken cancellationToken = default,
@@ -46,20 +76,20 @@ internal sealed class RetentionSettingsSaveCoordinatorV1(
         Operation operation;
         lock (_gate)
         {
-            if (_flight is not null)
+            if (_flight is { } flight)
             {
-                if (_operation is { } active
-                    && (active.Request.OperationId != request.OperationId || active.Request.Retention != request.Retention))
+                var active = _operation!.Request;
+                if (!SameCapacity(active, request)
+                    || (!ReferenceEquals(flight.InitialCaller, request) && !SameSettings(active.Settings, request.Settings)))
                     return Task.FromResult(new RetentionSettingsSaveResultV1(request.OperationId,
                         RetentionSaveStatusV1.DraftConflict, Error: "A different capacity operation or draft is already in flight."));
-                return _flight;
+                return flight.Task;
             }
             if (_operation is { } previous)
             {
                 if (previous.Request.OperationId == request.OperationId)
                 {
-                    if (previous.Request.Retention != request.Retention
-                        || JsonSerializer.Serialize(previous.Request.Settings) != JsonSerializer.Serialize(request.Settings))
+                    if (previous.Request.Retention != request.Retention || !SameSettings(previous.Request.Settings, request.Settings))
                         return Task.FromResult(Result(previous, RetentionSaveStatusV1.DraftConflict,
                             "The draft changed; the earlier operation does not apply these edits."));
                     if (previous.Finished) return Task.FromResult(previous.Result!);
@@ -70,6 +100,7 @@ internal sealed class RetentionSettingsSaveCoordinatorV1(
                     return Task.FromResult(previous.Result! with
                     {
                         Error = "The previous capacity operation must be resolved before another save.",
+                        CanReviseOtherSettings = false,
                     });
                 }
                 else
@@ -83,7 +114,7 @@ internal sealed class RetentionSettingsSaveCoordinatorV1(
             }
             _operation = operation;
             completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            _flight = completion.Task;
+            _flight = (operation.Result is null ? request : null, completion.Task);
         }
         _ = CompleteAsync(operation, completion, cancellationToken, onCommitStarted);
         return completion.Task;
@@ -232,17 +263,19 @@ internal sealed class RetentionSettingsSaveCoordinatorV1(
             MarkCommitInvoked(operation, onCommitStarted);
         }
 
-        try
+        if (operation.NextStage == 0)
         {
-            if (operation.NextStage == 0)
+            var settings = request.Settings.Clone();
+            try
             {
-                await applyOtherSettings(request.Settings.Clone());
+                await applyOtherSettings(settings);
                 operation.NextStage = 1;
             }
-        }
-        catch (Exception exception)
-        {
-            return Result(operation, RetentionSaveStatusV1.CapacityCommittedOtherSettingsFailed, exception.Message);
+            catch (Exception exception)
+            {
+                return Result(operation, RetentionSaveStatusV1.CapacityCommittedOtherSettingsFailed,
+                    exception.Message, canReviseOtherSettings: true);
+            }
         }
         try
         {
@@ -352,11 +385,12 @@ internal sealed class RetentionSettingsSaveCoordinatorV1(
             && result.DraftDigest == operation.Request.Retention.DraftDigest;
 
     private static RetentionSettingsSaveResultV1 Result(Operation operation, RetentionSaveStatusV1 status,
-        string? error = null) => new(operation.Request.OperationId, status, operation.Receipt, error);
+        string? error = null, bool canReviseOtherSettings = false)
+        => new(operation.Request.OperationId, status, operation.Receipt, error, canReviseOtherSettings);
 
     private sealed class Operation(RetentionSettingsSaveRequestV1 request)
     {
-        public RetentionSettingsSaveRequestV1 Request { get; } = request;
+        public RetentionSettingsSaveRequestV1 Request { get; set; } = request;
         public bool Started { get; set; }
         public bool CommitInvoked { get; set; }
         public bool Finished { get; set; }

@@ -8,7 +8,6 @@ using ClipBar.Core.Models;
 using ClipBar.App.Localization;
 using ClipBar.App.Services;
 using CommunityToolkit.Mvvm.ComponentModel;
-using Wpf.Ui.Controls;
 
 namespace ClipBar.App.ViewModels;
 
@@ -35,7 +34,6 @@ public sealed class ClipItemViewModel : ObservableObject
     private string _truncationDescription = string.Empty;
     private string _accessibleName = string.Empty;
     private string _groupLabel = string.Empty;
-    private SymbolRegular _iconSymbol;
     private bool _isPinned;
     private string? _collectionId;
     private string _collectionName = string.Empty;
@@ -63,20 +61,17 @@ public sealed class ClipItemViewModel : ObservableObject
     private bool _showIconSymbol;
 
     public ClipItemViewModel(ClipItem model)
-        : this(Prepare(CopyModel(model), new DisplayContext(DateTimeOffset.Now, TimeZoneInfo.Local),
-            MainViewModel.SourceDisplayName(model), null), null, "Large")
+        : this(PrepareCopy(model), null, "Large")
     {
     }
 
     internal ClipItemViewModel(ClipItem model, Func<ClipItem, BitmapImage?> thumbnailLoader)
-        : this(Prepare(CopyModel(model), new DisplayContext(DateTimeOffset.Now, TimeZoneInfo.Local),
-            MainViewModel.SourceDisplayName(model), null), thumbnailLoader, "Large")
+        : this(PrepareCopy(model), thumbnailLoader, "Large")
     {
     }
 
     internal ClipItemViewModel(ClipItem model, ImageSurface surface, Func<(int Width, int Height)> pixelPlan)
-        : this(Prepare(CopyModel(model), new DisplayContext(DateTimeOffset.Now, TimeZoneInfo.Local),
-            MainViewModel.SourceDisplayName(model), null), null, "Large", surface, pixelPlan)
+        : this(PrepareCopy(model), null, "Large", surface, pixelPlan)
     {
     }
 
@@ -110,6 +105,23 @@ public sealed class ClipItemViewModel : ObservableObject
         internal static readonly string Files = L.Get("History.Files");
         internal static readonly string FilesMany = L.Get("History.FilesMany");
         internal static readonly string EmptyText = L.Get("History.EmptyText");
+        internal static readonly string NowText = L.Get("History.Now");
+        internal static readonly string MinutesAgo = L.Get("History.MinutesAgo");
+        internal static readonly string Pinned = L.Get("History.Group.Pinned");
+        internal static readonly string Today = L.Get("History.Group.Today");
+        internal static readonly string Yesterday = L.Get("History.Group.Yesterday");
+        internal static readonly string Older = L.Get("History.Group.Older");
+        internal static readonly string TruncatedText = L.Get("History.Truncation.Text");
+        internal static readonly string TruncatedHtml = L.Get("History.Truncation.Html");
+        internal static readonly string TruncatedBoth = L.Get("History.Truncation.Both");
+        internal static readonly string TruncatedFiles = L.Get("History.Truncation.Files");
+        internal static readonly string AccessibleTruncated = L.Get("History.AccessibleTruncated");
+        internal static readonly string FavoriteBadge = L.Get("Favorites.Badge");
+        internal static readonly string FavoriteChoose = L.Get("Favorites.Choose");
+        internal static readonly string FavoriteAdd = L.Get("Favorites.Add");
+        internal static readonly string Protected = L.Get("Favorites.Protected");
+        internal static readonly string SourceAll = L.Get("Source.All");
+        internal static readonly string SourceUnknown = L.Get("Source.Unknown");
     }
 
     // Pure data only: a worker may prepare these, but never constructs a row/Dispatcher/view.
@@ -130,84 +142,94 @@ public sealed class ClipItemViewModel : ObservableObject
                 return new DateTimeOffset(next, zone.GetAmbiguousTimeOffsets(next).Max()).UtcDateTime;
             return TimeZoneInfo.ConvertTimeToUtc(next, zone);
         }
-        internal CultureInfo Culture { get; } = L.DisplayCulture;
-        internal string Language { get; } = L.CurrentLanguage;
-        internal string NowText { get; } = L.Get("History.Now");
-        internal string MinutesAgo { get; } = L.Get("History.MinutesAgo");
-        internal string Pinned { get; } = L.Get("History.Group.Pinned");
-        internal string Today { get; } = L.Get("History.Group.Today");
-        internal string Yesterday { get; } = L.Get("History.Group.Yesterday");
-        internal string Older { get; } = L.Get("History.Group.Older");
-        internal string TruncatedText { get; } = L.Get("History.Truncation.Text");
-        internal string TruncatedHtml { get; } = L.Get("History.Truncation.Html");
-        internal string TruncatedBoth { get; } = L.Get("History.Truncation.Both");
-        internal string AccessibleTruncated { get; } = L.Get("History.AccessibleTruncated");
-        internal string FavoriteBadge { get; } = L.Get("Favorites.Badge");
-        internal string FavoriteChoose { get; } = L.Get("Favorites.Choose");
-        internal string FavoriteAdd { get; } = L.Get("Favorites.Add");
-        internal string Protected { get; } = L.Get("Favorites.Protected");
-        internal string SourceAll { get; } = L.Get("Source.All");
-        internal string SourceUnknown { get; } = L.Get("Source.Unknown");
+        internal CultureInfo Culture => TitleText.Culture;
+        internal string Language => L.CurrentLanguage;
+        internal string SourceAll => TitleText.SourceAll;
+        internal string SourceUnknown => TitleText.SourceUnknown;
     }
 
     internal sealed record PreparedItem(
         ClipItem Model, string Title, string Subtitle, string GroupLabel,
-        string TruncationDescription, string AccessibleName, SymbolRegular IconSymbol,
+        string TruncationDescription, string AccessibleName,
         string CollectionName, string CollectionBadge, string CollectionTooltip,
         string ProtectionDescription, DateTime ValidUntil);
 
-    internal static ClipItem CopyModel(ClipItem item) => new()
-    {
-        Id = item.Id,
-        Kind = item.Kind,
-        Text = item.Text,
-        Html = item.Html,
-        Truncation = item.Truncation,
-        ImagePath = item.ImagePath,
-        FilePaths = [.. item.FilePaths],
-        SourceApp = item.SourceApp,
-        Hash = item.Hash,
-        IsPinned = item.IsPinned,
-        CollectionId = item.CollectionId,
-        CreatedAt = item.CreatedAt,
-        UpdatedAt = item.UpdatedAt,
-        SizeBytes = item.SizeBytes,
-        ImageWidth = item.ImageWidth,
-        ImageHeight = item.ImageHeight,
-    };
+    private static PreparedItem PrepareCopy(ClipItem model, string? collectionName = null)
+        => Prepare(model.Clone(), new DisplayContext(DateTimeOffset.Now, TimeZoneInfo.Local),
+            MainViewModel.SourceDisplayName(model), collectionName);
 
     internal static PreparedItem Prepare(ClipItem model, DisplayContext context, string sourceName, string? collectionName)
+        => new RowFormatter(context).Prepare(model, sourceName, collectionName);
+
+    internal struct RowFormatter(DisplayContext context)
     {
-        var title = BuildTitle(model);
-        var relativeTime = RelativeTime(model.UpdatedAt, context, out var validUntil);
-        var name = model.IsTruncated
-            ? string.Format(context.Culture, context.AccessibleTruncated, title) : title;
-        var folder = model.IsFavorite ? collectionName ?? string.Empty : string.Empty;
-        var badge = model.IsFavorite ? string.Format(context.Culture, context.FavoriteBadge,
-            string.IsNullOrEmpty(folder) ? context.FavoriteChoose : folder) : string.Empty;
-        var protection = model.IsProtected ? context.Protected : string.Empty;
-        if (model.IsFavorite) name += " · " + badge;
-        if (model.IsProtected) name += " · " + protection;
-        var truncation = !model.IsTruncated ? string.Empty
-            : (model.Truncation & (ClipTruncation.Text | ClipTruncation.Html)) switch
+        private int _relativeMinutes;
+        private string? _relativeLabel;
+        private long _absoluteMinute;
+        private string? _absoluteLabel;
+        private string? _lastSource;
+        private string? _lastTime;
+        private string? _lastSubtitle;
+
+        internal PreparedItem Prepare(ClipItem model, string sourceName, string? collectionName)
+        {
+            var title = BuildTitle(model);
+            var subtitle = Subtitle(model.UpdatedAt, sourceName, out var validUntil, out var localTime);
+            var folder = model.IsFavorite ? collectionName ?? string.Empty : string.Empty;
+            var details = CollectionPresentation(title, model.IsTruncated, model.IsFavorite, model.IsProtected, folder);
+            return new(model, title, subtitle, BuildGroupLabel(model.IsPinned, localTime, context.Now.Date),
+                DescribeTruncation(model), details.Name, folder, details.Badge, details.Tooltip, details.Protection, validUntil);
+        }
+
+        internal string Subtitle(long updatedAt, string source, out DateTime validUntil, out DateTime localTime)
+        {
+            var label = RelativeTime(updatedAt, out validUntil, out localTime);
+            if (_lastSubtitle is not null && source == _lastSource && label == _lastTime) return _lastSubtitle;
+            _lastSource = source;
+            _lastTime = label;
+            return _lastSubtitle = source + " · " + label;
+        }
+
+        internal string RelativeTime(long unixMilliseconds, out DateTime validUntil, out DateTime time)
+        {
+            var instant = DateTimeOffset.FromUnixTimeMilliseconds(unixMilliseconds);
+            time = TimeZoneInfo.ConvertTime(instant, context.TimeZone).DateTime;
+            var delta = context.UtcNow - instant.UtcDateTime;
+            validUntil = context.NextDayUtc;
+            if (delta.TotalSeconds < 45)
             {
-                ClipTruncation.Text => context.TruncatedText,
-                ClipTruncation.Html => context.TruncatedHtml,
-                _ => context.TruncatedBoth,
-            };
-        return new(model, title, sourceName + " · " + relativeTime, BuildGroupLabel(model, context),
-            truncation, name, model.Kind switch
+                if ((validUntil - instant.UtcDateTime).TotalSeconds > 45) validUntil = instant.UtcDateTime.AddSeconds(45);
+                return TitleText.NowText;
+            }
+
+            if (delta.TotalMinutes < 60)
             {
-                ClipKind.Image => SymbolRegular.Image24,
-                ClipKind.Files => SymbolRegular.Folder24,
-                _ => SymbolRegular.TextDescription24,
-            }, folder, badge, model.IsFavorite ? badge + " · " + protection : context.FavoriteAdd,
-            protection, validUntil);
+                var elapsedMinutes = (int)delta.TotalMinutes;
+                var expires = instant.UtcDateTime.AddMinutes(elapsedMinutes + 1);
+                if (expires < validUntil) validUntil = expires;
+                var displayMinutes = Math.Max(1, elapsedMinutes);
+                if (_relativeLabel is not null && displayMinutes == _relativeMinutes) return _relativeLabel;
+                _relativeLabel = string.Format(context.Culture, TitleText.MinutesAgo, displayMinutes);
+                _relativeMinutes = displayMinutes;
+                return _relativeLabel;
+            }
+
+            var minute = time.Ticks / TimeSpan.TicksPerMinute;
+            if (_absoluteLabel is not null && minute == _absoluteMinute) return _absoluteLabel;
+            var english = context.Language == "en";
+            var label = time.Year == context.Now.Year
+                ? time.ToString(english ? "MMM d HH:mm" : "M月d日 HH:mm", context.Culture)
+                : time.ToString(english ? "MMM d, yyyy HH:mm" : "yyyy年M月d日 HH:mm", context.Culture);
+            _absoluteMinute = minute;
+            return _absoluteLabel = label;
+        }
     }
 
     public ClipItem Model => _model;
     public int PendingThumbnailPixelWidth => _pendingThumbnailPixels.Width;
     public int PendingThumbnailPixelHeight => _pendingThumbnailPixels.Height;
+    internal bool DeferThumbnailStart { get; set; }
+    internal int HistorySlotCount { get; set; }
 
     public string Id => _model.Id;
 
@@ -223,8 +245,14 @@ public sealed class ClipItemViewModel : ObservableObject
     public bool IsMenuAnchor
     {
         get => _isMenuAnchor;
-        set => SetProperty(ref _isMenuAnchor, value);
+        set
+        {
+            if (SetProperty(ref _isMenuAnchor, value) && !IsPointerOver)
+                OnPropertyChanged(nameof(IsCardHovered));
+        }
     }
+
+    public bool IsCardHovered => IsPointerOver || IsMenuAnchor;
 
     /// <summary>
     /// Observable, unlike a plain pass-through to the model: the card's pin colour is bound to
@@ -252,24 +280,24 @@ public sealed class ClipItemViewModel : ObservableObject
     /// <summary>A rename is presentation metadata, never an image-content change.</summary>
     public void SetCollectionName(string? name)
     {
-        if (SetProperty(ref _collectionName, IsFavorite ? name ?? string.Empty : string.Empty, nameof(CollectionName)))
-        {
-            RefreshCollectionPresentation();
-        }
+        if (!SetProperty(ref _collectionName, IsFavorite ? name ?? string.Empty : string.Empty, nameof(CollectionName))) return;
+        var details = CollectionPresentation(Title, IsTruncated, IsFavorite, IsProtected, CollectionName);
+        SetProperty(ref _collectionBadge, details.Badge, nameof(CollectionBadge));
+        SetProperty(ref _protectionDescription, details.Protection, nameof(ProtectionDescription));
+        SetProperty(ref _collectionTooltip, details.Tooltip, nameof(CollectionTooltip));
+        AccessibleName = details.Name;
     }
 
-    private void RefreshCollectionPresentation()
+    private static (string Name, string Badge, string Protection, string Tooltip) CollectionPresentation(
+        string title, bool truncated, bool favorite, bool protectedItem, string folder)
     {
-        var badge = IsFavorite ? L.Format("Favorites.Badge",
-            string.IsNullOrEmpty(CollectionName) ? L.Get("Favorites.Choose") : CollectionName) : string.Empty;
-        var protection = IsProtected ? L.Get("Favorites.Protected") : string.Empty;
-        SetProperty(ref _collectionBadge, badge, nameof(CollectionBadge));
-        SetProperty(ref _protectionDescription, protection, nameof(ProtectionDescription));
-        SetProperty(ref _collectionTooltip, IsFavorite ? badge + " · " + protection : L.Get("Favorites.Add"), nameof(CollectionTooltip));
-        var name = BuildAccessibleName(Title, IsTruncated);
-        if (IsFavorite) name += " · " + badge;
-        if (IsProtected) name += " · " + protection;
-        AccessibleName = name;
+        var name = BuildAccessibleName(title, truncated);
+        var badge = favorite ? string.Format(TitleText.Culture, TitleText.FavoriteBadge,
+            string.IsNullOrEmpty(folder) ? TitleText.FavoriteChoose : folder) : string.Empty;
+        var protection = protectedItem ? TitleText.Protected : string.Empty;
+        if (favorite) name += " · " + badge;
+        if (protectedItem) name += " · " + protection;
+        return (name, badge, protection, favorite ? badge + " · " + protection : TitleText.FavoriteAdd);
     }
 
     /// <summary>Also a sort key, so a touch (same content copied again) has to notify.</summary>
@@ -332,15 +360,13 @@ public sealed class ClipItemViewModel : ObservableObject
     public bool IsPointerOver
     {
         get => _isPointerOver;
-        set => SetProperty(ref _isPointerOver, value);
+        set
+        {
+            if (SetProperty(ref _isPointerOver, value) && !IsMenuAnchor)
+                OnPropertyChanged(nameof(IsCardHovered));
+        }
     }
     private bool _isPointerOver;
-
-    public SymbolRegular IconSymbol
-    {
-        get => _iconSymbol;
-        private set => SetProperty(ref _iconSymbol, value);
-    }
 
     /// <summary>
     /// True when this clip has an image file to show, independent of whether it is decoded yet.
@@ -518,33 +544,36 @@ public sealed class ClipItemViewModel : ObservableObject
     {
         get
         {
-            if (!_thumbnailSuspended && !_thumbnailLoaded && _hasThumbnail)
+            if (!_thumbnailSuspended && !_thumbnailLoaded && _hasThumbnail && !DeferThumbnailStart)
             {
                 _thumbnailLoaded = true;
                 var version = _thumbnailVersion;
-                var request = new ClipItem
-                {
-                    Id = _model.Id,
-                    Kind = _model.Kind,
-                    ImagePath = _model.ImagePath,
-                    ImageWidth = _model.ImageWidth,
-                    ImageHeight = _model.ImageHeight,
-                };
                 if (_thumbnailLoader is not null)
                 {
                     // Retain the old explicit observation/injection seam for its existing callers.
                     // It is never selected by a default production Main or Preview row.
+                    var request = new ClipItem
+                    {
+                        Id = _model.Id,
+                        Kind = _model.Kind,
+                        ImagePath = _model.ImagePath,
+                        ImageWidth = _model.ImageWidth,
+                        ImageHeight = _model.ImageHeight,
+                    };
                     _thumbnailCts?.Dispose();
                     _thumbnailCts = new CancellationTokenSource();
-                    _ = LoadThumbnailAsync(request, _thumbnailVersion, _thumbnailCts.Token);
+                    _ = LoadThumbnailAsync(request, version, _thumbnailCts.Token);
                 }
                 else
                 {
-                    _thumbnailDesiredPixels = _visiblePixelPlan ?? _thumbnailPixelPlan?.Invoke() ?? DefaultThumbnailPixelPlan;
-                    var (width, height) = ThumbnailRequestPixels(_thumbnailDesiredPixels);
+                    var request = (_model.Id, _model.Hash, _model.ImagePath, _model.ImageWidth, _model.ImageHeight);
+                    var desired = _visiblePixelPlan ?? _thumbnailPixelPlan?.Invoke() ?? DefaultThumbnailPixelPlan;
+                    if (version != _thumbnailVersion) return _thumbnail;
+                    _thumbnailDesiredPixels = desired;
+                    var (width, height) = ThumbnailRequestPixels(desired);
                     if (SetPendingThumbnailPixels((width, height))) NotifyPendingThumbnailPixels();
                     if (version != _thumbnailVersion) return _thumbnail;
-                    var key = new ImageRequestKey(request.Id, $"{_model.Hash}:{request.ImageWidth}x{request.ImageHeight}",
+                    var key = new ImageRequestKey(request.Id, $"{request.Hash}:{request.ImageWidth}x{request.ImageHeight}",
                         request.ImagePath!, ThumbnailUse, width, height);
                     var subscription = ImageAdmissionController.Shared.Subscribe(
                         new ImageDecodeRequest(key, LiveBufferCopies: 4, SourcePath: request.ImagePath), _imageSurface);
@@ -562,8 +591,7 @@ public sealed class ClipItemViewModel : ObservableObject
     /// group key changed, which is the only case the collection view must be told to re-order.
     /// </summary>
     public bool Update(ClipItem model)
-        => Update(Prepare(CopyModel(model), new DisplayContext(DateTimeOffset.Now, TimeZoneInfo.Local),
-            MainViewModel.SourceDisplayName(model), model.CollectionId == CollectionId ? CollectionName : null));
+        => Update(PrepareCopy(model, model.CollectionId == CollectionId ? CollectionName : null));
 
     internal bool NeedsRegroup(PreparedItem item)
         => _isPinned != item.Model.IsPinned || _updatedAt != item.Model.UpdatedAt
@@ -579,7 +607,8 @@ public sealed class ClipItemViewModel : ObservableObject
         }
 
         var needsRegroup = NeedsRegroup(item);
-        var imageChanged = _model.Kind != model.Kind
+        var kindChanged = _model.Kind != model.Kind;
+        var imageChanged = kindChanged
             || !string.Equals(_model.ImagePath, model.ImagePath, StringComparison.Ordinal)
             || !string.Equals(_model.Hash, model.Hash, StringComparison.Ordinal)
             || _model.ImageWidth != model.ImageWidth || _model.ImageHeight != model.ImageHeight;
@@ -596,6 +625,7 @@ public sealed class ClipItemViewModel : ObservableObject
         var pendingPixelsChanged = imageChanged && SetPendingThumbnailPixels(
             ThumbnailRequestPixels(_visiblePixelPlan ?? _thumbnailDesiredPixels));
         ApplyPrepared(item);
+        if (kindChanged) OnPropertyChanged(nameof(Kind));
         if (imageChanged)
         {
             if (pendingPixelsChanged) NotifyPendingThumbnailPixels();
@@ -623,7 +653,6 @@ public sealed class ClipItemViewModel : ObservableObject
         SetProperty(ref _protectionDescription, item.ProtectionDescription, nameof(ProtectionDescription));
         AccessibleName = item.AccessibleName;
         GroupLabel = item.GroupLabel;
-        IconSymbol = item.IconSymbol;
         // Keep a corrupt-path fallback sticky across refreshes, as before.
         if (!string.Equals(_decodeFailedPath, _model.ImagePath, StringComparison.Ordinal))
             _decodeFailedPath = null;
@@ -633,18 +662,19 @@ public sealed class ClipItemViewModel : ObservableObject
     }
 
     internal static string BuildAccessibleName(string title, bool isTruncated)
-        => isTruncated ? L.Format("History.AccessibleTruncated", title) : title;
+        => isTruncated ? string.Format(TitleText.Culture, TitleText.AccessibleTruncated, title) : title;
 
     internal static string DescribeTruncation(ClipItem item)
     {
         if (!item.IsTruncated) return string.Empty;
+        if (item.Kind == ClipKind.Files) return TitleText.TruncatedFiles;
 
         // Deduplication retains prior capture evidence; this is not a claim about the latest copy.
         return (item.Truncation & (ClipTruncation.Text | ClipTruncation.Html)) switch
         {
-            ClipTruncation.Text => L.Get("History.Truncation.Text"),
-            ClipTruncation.Html => L.Get("History.Truncation.Html"),
-            _ => L.Get("History.Truncation.Both"),
+            ClipTruncation.Text => TitleText.TruncatedText,
+            ClipTruncation.Html => TitleText.TruncatedHtml,
+            _ => TitleText.TruncatedBoth,
         };
     }
 
@@ -671,47 +701,21 @@ public sealed class ClipItemViewModel : ObservableObject
                 if (text.IsEmpty) return TitleText.EmptyText;
                 var newline = text.IndexOfAny('\r', '\n');
                 var line = (newline < 0 ? text : text[..newline]).TrimEnd();
-                return line.Length > 180 ? string.Concat(line[..180], "…") : line.ToString();
+                const int limit = 180;
+                if (line.Length <= limit) return line.Length == item.Text!.Length ? item.Text : line.ToString();
+                var end = char.IsSurrogatePair(line[limit - 1], line[limit]) ? limit - 1 : limit;
+                return string.Concat(line[..end], "…");
         }
     }
 
     internal static string RelativeTime(long unixMilliseconds, DisplayContext context, out DateTime validUntil)
+        => new RowFormatter(context).RelativeTime(unixMilliseconds, out validUntil, out _);
+
+    private static string BuildGroupLabel(bool pinned, DateTime time, DateTime today)
     {
-        var instant = DateTimeOffset.FromUnixTimeMilliseconds(unixMilliseconds);
-        var time = TimeZoneInfo.ConvertTime(instant, context.TimeZone).DateTime;
-        var now = context.Now;
-        var delta = context.UtcNow - instant.UtcDateTime;
-        validUntil = context.NextDayUtc;
-        if (delta.TotalSeconds < 45)
-        {
-            var expires = instant.UtcDateTime.AddSeconds(45);
-            if (expires < validUntil) validUntil = expires;
-            return context.NowText;
-        }
-
-        if (delta.TotalMinutes < 60)
-        {
-            // At 45–59 seconds display one minute, but keep the first full-minute deadline.
-            var elapsedMinutes = (int)delta.TotalMinutes;
-            var expires = instant.UtcDateTime.AddMinutes(elapsedMinutes + 1);
-            if (expires < validUntil) validUntil = expires;
-            return string.Format(context.Culture, context.MinutesAgo, Math.Max(1, elapsedMinutes));
-        }
-
-        // Dates, including the year across a year boundary, retain the existing presentation.
-        var english = context.Language == "en";
-        return time.Year == now.Year
-            ? time.ToString(english ? "MMM d HH:mm" : "M月d日 HH:mm", context.Culture)
-            : time.ToString(english ? "MMM d, yyyy HH:mm" : "yyyy年M月d日 HH:mm", context.Culture);
-    }
-
-    private static string BuildGroupLabel(ClipItem item, DisplayContext context)
-    {
-        if (item.IsPinned) return context.Pinned;
-        var time = TimeZoneInfo.ConvertTime(DateTimeOffset.FromUnixTimeMilliseconds(item.UpdatedAt), context.TimeZone).DateTime;
-        var today = context.Now.Date;
-        return time.Date == today ? context.Today
-            : time.Date == today.AddDays(-1) ? context.Yesterday : context.Older;
+        if (pinned) return TitleText.Pinned;
+        return time.Date == today ? TitleText.Today
+            : time.Date == today.AddDays(-1) ? TitleText.Yesterday : TitleText.Older;
     }
 
     internal void SuspendVisibleThumbnail()
@@ -720,11 +724,19 @@ public sealed class ClipItemViewModel : ObservableObject
         CancelPendingThumbnail();
     }
 
+    internal bool TryResumeNonImage()
+    {
+        if (_model.Kind == ClipKind.Image) return false;
+        _dispatcher.VerifyAccess();
+        _thumbnailSuspended = false;
+        return true;
+    }
+
     internal void ResumeVisibleThumbnail(double availableWidth, double availableHeight, DpiScale dpi,
         bool explicitEntry = false, bool deferUpdate = false)
     {
+        if (TryResumeNonImage()) return;
         _dispatcher.VerifyAccess();
-        if (_model.Kind != ClipKind.Image) return;
         _visibleImageRequest = (availableWidth, availableHeight, dpi);
         // Native sizing still lays out and realizes rows. Only an already displayed image's
         // replacement waits for the final plan; newly entering images can load immediately.

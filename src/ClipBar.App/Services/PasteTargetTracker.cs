@@ -3,7 +3,22 @@ using ClipBar.App.Platform;
 namespace ClipBar.App.Services;
 
 /// <summary>A native focus identity, never a value, title, document or guessed child control.</summary>
-public readonly record struct PasteFocusIdentity(IntPtr Window, uint ProcessId, uint ThreadId, string ClassName);
+public readonly record struct PasteFocusIdentity(IntPtr Window, uint ProcessId, uint ThreadId, string ClassName)
+{
+    private const long EditPasswordStyle = 0x0020;
+    private const long EditReadOnlyStyle = 0x0800;
+
+    internal bool IsReadOnly { get; private init; }
+    internal bool IsPassword { get; private init; }
+    internal bool BlocksAutomaticPaste => IsReadOnly || IsPassword;
+
+    internal PasteFocusIdentity WithEditStyle(long style)
+        => this with
+        {
+            IsReadOnly = (style & EditReadOnlyStyle) != 0,
+            IsPassword = (style & EditPasswordStyle) != 0,
+        };
+}
 
 /// <summary>Frozen before the first await; the two-argument form alone is not safe for input.</summary>
 public readonly record struct PasteTargetIdentity(IntPtr Window, uint ProcessId)
@@ -12,6 +27,7 @@ public readonly record struct PasteTargetIdentity(IntPtr Window, uint ProcessId)
     public string WindowClass { get; init; } = string.Empty;
     public PasteFocusIdentity Focus { get; init; }
     internal FocusedPasteField? FocusedField { get; init; }
+    internal bool NativeFallbackAuthorized { get; init; }
 }
 
 /// <summary>Injectable native metadata. Reading never activates a window or inspects its contents.</summary>

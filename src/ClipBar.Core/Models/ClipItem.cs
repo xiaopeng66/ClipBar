@@ -17,8 +17,12 @@ public sealed class ClipItem
 
     public ClipTruncation Truncation { get; set; }
 
-    public bool IsTruncated => Kind == ClipKind.Text
-        && (Truncation & (ClipTruncation.Text | ClipTruncation.Html)) != ClipTruncation.None;
+    public bool IsTruncated => Kind switch
+    {
+        ClipKind.Text => (Truncation & (ClipTruncation.Text | ClipTruncation.Html)) != ClipTruncation.None,
+        ClipKind.Files => (Truncation & ClipTruncation.Files) != ClipTruncation.None,
+        _ => false,
+    };
 
     public string? ImagePath { get; set; }
 
@@ -46,6 +50,13 @@ public sealed class ClipItem
     public int ImageWidth { get; set; }
 
     public int ImageHeight { get; set; }
+
+    public ClipItem Clone()
+    {
+        var copy = (ClipItem)MemberwiseClone();
+        copy.FilePaths = [.. FilePaths];
+        return copy;
+    }
 
     public string DisplayText
     {
@@ -76,4 +87,5 @@ public enum ClipTruncation
     None = 0,
     Text = 1,
     Html = 2,
+    Files = 4,
 }

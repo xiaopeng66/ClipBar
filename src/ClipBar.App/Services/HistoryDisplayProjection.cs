@@ -33,22 +33,24 @@ public sealed class HistoryDisplayNode
     internal HistoryDisplayNode(int index, ClipItemViewModel row)
     {
         Index = index;
-        Row = row;
+        Content = row;
+        RowId = row.Id;
         Kind = HistoryDisplayNodeKind.Clip;
     }
 
     internal HistoryDisplayNode(int index, HistoryDisplayGroup header)
     {
         Index = index;
-        Header = header;
+        Content = header;
         Kind = HistoryDisplayNodeKind.Header;
     }
 
     public int Index { get; }
     public HistoryDisplayNodeKind Kind { get; }
-    public ClipItemViewModel? Row { get; }
-    public HistoryDisplayGroup? Header { get; }
-    public object Content => (object?)Row ?? Header!;
+    internal string? RowId { get; }
+    public ClipItemViewModel? Row => Content as ClipItemViewModel;
+    public HistoryDisplayGroup? Header => Content as HistoryDisplayGroup;
+    public object Content { get; }
 }
 
 /// <summary>
@@ -59,6 +61,7 @@ public sealed class HistoryDisplayNode
 /// </summary>
 public sealed class RowSlot : INotifyPropertyChanged
 {
+    private static readonly PropertyChangedEventArgs ContentChanged = new(nameof(Content));
     private HistoryDisplayNode? _node;
 
     internal RowSlot(int physicalIndex) => PhysicalIndex = physicalIndex;
@@ -84,9 +87,7 @@ public sealed class RowSlot : INotifyPropertyChanged
         // A disposed owner must not publish Content changes into its already-closed WPF
         // cells. Break event and snapshot references without touching their visual DPs.
         PropertyChanged = null;
-        if (_node is null) return;
-        _node = null;
-        BindingVersion++;
+        Rebind(null);
     }
 
     internal void Rebind(HistoryDisplayNode? node)
@@ -97,7 +98,9 @@ public sealed class RowSlot : INotifyPropertyChanged
         BindingVersion++;
         // A move of the same real row only changes its inspectable semantic position.
         // Never broadcast row properties, empty property names, or collection Replace.
-        if (!ReferenceEquals(oldContent, Content))
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Content)));
+        if (ReferenceEquals(oldContent, Content)) return;
+        if (oldContent is ClipItemViewModel previous) previous.HistorySlotCount--;
+        if (Row is { } current) current.HistorySlotCount++;
+        PropertyChanged?.Invoke(this, ContentChanged);
     }
 }

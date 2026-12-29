@@ -29,7 +29,10 @@ public sealed partial class SqliteClipRepository
                     Mode = SqliteOpenMode.ReadOnly, Pooling = false,
                 }.ToString());
                 await preflight.OpenAsync(cancellationToken).ConfigureAwait(false);
-                RejectUnsupportedVersion(await ReadVersionAsync(preflight, null, cancellationToken).ConfigureAwait(false));
+                var recordedVersion = await ReadVersionAsync(preflight, null, cancellationToken).ConfigureAwait(false);
+                RejectUnsupportedVersion(recordedVersion);
+                if (recordedVersion == CurrentSchemaVersion)
+                    await ValidateRetentionSchemaAsync(preflight, null, cancellationToken).ConfigureAwait(false);
             }
             // A rejected/failed initialization must release its file handle, not retain it in a pool.
             await using var connection = await OpenConnectionAsync(cancellationToken, pooling: false).ConfigureAwait(false);
@@ -51,15 +54,18 @@ public sealed partial class SqliteClipRepository
                     throw new InvalidDataException("The versioned history database is missing its clips table.");
 
                 if (hasHistory && version < CurrentSchemaVersion)
-                    await SqliteDatabaseBackup.CreateAsync(_databasePath, version, cancellationToken).ConfigureAwait(false);
+                    await SqliteDatabaseBackup.CreateAsync(_databasePath, version, CurrentSchemaVersion, cancellationToken).ConfigureAwait(false);
 
                 if (!hasHistory)
                     await CreateSchemaAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
                 else if (version < CurrentSchemaVersion)
                     await MigrateAsync(connection, transaction, version, cancellationToken).ConfigureAwait(false);
 
+                if (version == CurrentSchemaVersion)
+                    await ValidateRetentionSchemaAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+                else
+                    await EnsureRetentionSchemaAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
                 await EnsureQueryIndexesAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-                await EnsureRetentionSchemaAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
                 await RepairImagePathsAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
                 if (version < CurrentSchemaVersion)
                 {
@@ -72,11 +78,11 @@ public sealed partial class SqliteClipRepository
                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            // These persistent pragmas must follow successful backup/migration, never precede
-            // the version guard or make a failed backup mutate the source's journal mode.
+            // Changing journal mode must follow successful backup/migration. After the commit,
+            // finish initialization without reporting cancellation for already committed changes.
             await using var pragmas = connection.CreateCommand();
             pragmas.CommandText = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;";
-            await pragmas.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await pragmas.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
             _initialized = true;
         }
         finally { gate.Release(); }
@@ -114,7 +120,7 @@ public sealed partial class SqliteClipRepository
 
     private static async Task EnsureQueryIndexesAsync(SqliteConnection connection, SqliteTransaction transaction, CancellationToken cancellationToken)
     {
-        // Index maintenance also runs for existing schema 5 histories, without a migration stamp
+        // Index maintenance also runs for current histories, without a migration stamp
         // or backup. The initialization write reservation makes this safe across instances.
         await using var command = connection.CreateCommand();
         command.Transaction = transaction;
@@ -124,6 +130,23 @@ public sealed partial class SqliteClipRepository
             CREATE INDEX IF NOT EXISTS idx_clips_image_path ON clips(image_path) WHERE image_path IS NOT NULL;
             """;
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task ValidateRetentionSchemaAsync(SqliteConnection connection,
+        SqliteTransaction? transaction, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT COUNT(*) FROM sqlite_master
+            WHERE (type='table' AND name IN ('clips','collections','retention_state','retention_operations'))
+                OR (type='trigger' AND name IN ('trg_retention_clips_insert','trg_retention_clips_update',
+                    'trg_retention_clips_delete','trg_retention_collections_insert',
+                    'trg_retention_collections_update','trg_retention_collections_delete'));
+            """;
+        if (Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) != 10)
+            throw new InvalidDataException("The versioned history database is missing required retention tables or triggers.");
+        await ReadRetentionPolicyAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task EnsureRetentionSchemaAsync(

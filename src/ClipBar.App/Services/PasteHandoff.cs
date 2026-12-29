@@ -67,7 +67,7 @@ internal sealed class PasteHandoff(IPasteHandoffEnvironment environment, Focused
             return outcome;
         }
 
-        (PasteStage Stage, PasteFailure Reason)? Guard(bool requireForeground)
+        (PasteStage Stage, PasteFailure Reason)? CheckTransaction()
         {
             stage = PasteStage.Session;
             if (cancellationToken.IsCancellationRequested || (isSessionCurrent is not null && !isSessionCurrent())
@@ -77,7 +77,12 @@ internal sealed class PasteHandoff(IPasteHandoffEnvironment environment, Focused
             stage = PasteStage.Clipboard;
             if (clipboardSequence == 0 || environment.ClipboardSequence != clipboardSequence)
                 return (stage, PasteFailure.ClipboardChanged);
+            return null;
+        }
 
+        (PasteStage Stage, PasteFailure Reason)? Guard(bool requireForeground)
+        {
+            if (CheckTransaction() is { } cancelled) return cancelled;
             stage = PasteStage.Target;
             if (target.Window == IntPtr.Zero)
             {
@@ -88,9 +93,11 @@ internal sealed class PasteHandoff(IPasteHandoffEnvironment environment, Focused
                 return (stage, PasteFailure.TargetChanged);
 
             stage = PasteStage.Focus;
+            if (unverifiedReason != PasteFailure.None) return (StageFor(unverifiedReason), unverifiedReason);
+            if (target.Focus.BlocksAutomaticPaste) return (stage, PasteFailure.FocusUnavailable);
             var field = target.FocusedField;
-            if (field is not null && mainFocus is null) return (stage, PasteFailure.FocusUnavailable);
-            if (field is null && !PasteTarget.HasVerifiedFocus(target))
+            if (PasteTarget.RequiresFieldRecheck(target) && mainFocus is null) return (stage, PasteFailure.FocusUnavailable);
+            if (field is null && !PasteTarget.HasNativeSendEvidence(target))
             {
                 var reason = unverifiedReason == PasteFailure.None ? PasteFailure.FocusUnavailable : unverifiedReason;
                 return (StageFor(reason), reason);
@@ -105,7 +112,10 @@ internal sealed class PasteHandoff(IPasteHandoffEnvironment environment, Focused
                 // An inactive virtual field cannot be queried for focus. Its live anchor may
                 // authorize the same-root activation only; definitive focus is checked below.
                 if (mainFocus is null || !mainFocus.IsAnchorPresent(target, field)) return (stage, PasteFailure.FocusUnavailable);
-                if (PasteTarget.HasVerifiedFocus(currentTarget)) return (stage, PasteFailure.FocusChanged);
+                if (target.Focus != current.Focus
+                    && !(current.Focus == default && current.FocusNotReportedWhileInactive
+                        && !current.IsForeground && !requireForeground && IsPanelSender(environment.ForegroundWindow)))
+                    return (stage, PasteFailure.FocusChanged);
                 if (environment.ForegroundWindow == target.Window)
                 {
                     if (!current.IsForeground || !mainFocus.IsInputCurrent(target, field)) return (stage, PasteFailure.FocusChanged);
@@ -131,7 +141,7 @@ internal sealed class PasteHandoff(IPasteHandoffEnvironment environment, Focused
 
             stage = PasteStage.Foreground;
             var foreground = environment.ForegroundWindow;
-            if (foreground != target.Window && (requireForeground || !IsPanelSender(foreground)))
+            if (foreground == target.Window ? !current.IsForeground : requireForeground || !IsPanelSender(foreground))
                 return (stage, PasteFailure.ForegroundChanged);
             return null;
         }
@@ -141,7 +151,7 @@ internal sealed class PasteHandoff(IPasteHandoffEnvironment environment, Focused
                     || (handoffStarted && problem.Reason == PasteFailure.ForegroundChanged)
                 ? PasteOutcome.Cancelled : PasteOutcome.CopiedOnly, problem.Stage, problem.Reason);
 
-        async Task<(PasteStage Stage, PasteFailure Reason)?> RevalidateVirtualFieldAsync(FocusedPasteField field, bool requireKeysUp)
+        async Task<(PasteStage Stage, PasteFailure Reason)?> RevalidateFieldAsync(bool requireKeysUp)
         {
             if (mainFocus is null) return (PasteStage.Focus, PasteFailure.FocusUnavailable);
             PasteFailure CheckRequest() => Guard(requireForeground: true)?.Reason
@@ -150,9 +160,11 @@ internal sealed class PasteHandoff(IPasteHandoffEnvironment environment, Focused
             var proof = await mainFocus.CaptureAsync(target, selfProcessId, CheckRequest, cancellationToken).ConfigureAwait(true);
             if (Guard(requireForeground: true) is { } afterProbe) return afterProbe;
             if (requireKeysUp && environment.OtherKeysDown) return (PasteStage.Keys, PasteFailure.KeysChanged);
-            if (proof.Field is null) return (PasteStage.Focus, proof.Failure);
-            return field.Matches(proof.Field) && mainFocus.IsAnchorPresent(target, field) && mainFocus.IsInputCurrent(target, field)
-                ? null : (PasteStage.Focus, PasteFailure.FocusChanged);
+            var failure = PasteTarget.MatchFieldProof(target, proof);
+            if (failure != PasteFailure.None) return (StageFor(failure), failure);
+            if (target.FocusedField is { } field && (!mainFocus.IsAnchorPresent(target, field) || !mainFocus.IsInputCurrent(target, field)))
+                return (PasteStage.Focus, PasteFailure.FocusChanged);
+            return null;
         }
 
         try
@@ -173,12 +185,14 @@ internal sealed class PasteHandoff(IPasteHandoffEnvironment environment, Focused
                     handoffStarted = true;
                     environment.Activate(target.Window);
                     await environment.DelayAsync(60, cancellationToken).ConfigureAwait(true);
+                    if (CheckTransaction() is { } cancelled) return Refuse(cancelled);
+                    stage = PasteStage.Foreground;
                     if (IsPanelSender(environment.ForegroundWindow))
                         return Finish(PasteOutcome.CopiedOnly, stage, PasteFailure.ForegroundDenied);
                     // A virtual child can change while its hosting HWND stays identical. Verify
                     // its exact identity on return, before waiting for keys or settling further.
-                    if (target.FocusedField is { } activatedField
-                        && await RevalidateVirtualFieldAsync(activatedField, requireKeysUp: false).ConfigureAwait(true) is { } returned)
+                    if (PasteTarget.RequiresFieldRecheck(target)
+                        && await RevalidateFieldAsync(requireKeysUp: false).ConfigureAwait(true) is { } returned)
                         return Refuse(returned);
                 }
             }
@@ -206,8 +220,8 @@ internal sealed class PasteHandoff(IPasteHandoffEnvironment environment, Focused
             // SendInput has no HWND argument: this last check cannot make validation+send atomic.
             // There is no retry, and API success must not be described as confirmed insertion.
             if (Guard(requireForeground: true) is { } immediatelyBeforeSend) return Refuse(immediatelyBeforeSend);
-            if (target.FocusedField is { } field
-                && await RevalidateVirtualFieldAsync(field, requireKeysUp: true).ConfigureAwait(true) is { } finalProof)
+            if (PasteTarget.RequiresFieldRecheck(target)
+                && await RevalidateFieldAsync(requireKeysUp: true).ConfigureAwait(true) is { } finalProof)
                 return Refuse(finalProof);
             stage = PasteStage.Keys;
             if (environment.OtherKeysDown) return Finish(PasteOutcome.Cancelled, stage, PasteFailure.KeysChanged);

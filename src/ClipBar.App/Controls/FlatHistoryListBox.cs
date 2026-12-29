@@ -43,6 +43,7 @@ public sealed class FlatHistoryListBox : ListBox
     private bool _focusCallbackQueued;
     private bool? _pendingPageForward;
     private long _pendingPageVersion;
+    private long _navigationVersion;
     private readonly PointerSelectionController _pointerInput;
     private ClipBar.App.MainWindow? _owner;
     private HashSet<ClipItemViewModel>? _thumbnailRebindRows;
@@ -205,14 +206,18 @@ public sealed class FlatHistoryListBox : ListBox
     internal void BeginThumbnailRebind()
     {
         if (_closed || ThumbnailUpdatesStopped || !Display.IsCurrentProjection) return;
-        var rows = new HashSet<ClipItemViewModel>(ReferenceEqualityComparer.Instance);
+        HashSet<ClipItemViewModel>? rows = null;
         for (var index = 0; index < Display.Slots.Count; index++)
-            if (ItemContainerGenerator.ContainerFromIndex(index) is FlatHistoryListBoxItem cell
+            if (Display.Slots[index].Row is { Kind: ClipKind.Image } row
+                && ItemContainerGenerator.ContainerFromIndex(index) is FlatHistoryListBoxItem cell
                 && cell.ThumbnailAttachmentActive && ReferenceEquals(cell.OwnerList, this)
-                && ReferenceEquals(cell.Slot, Display.Slots[index]) && cell.Slot.Row is { Kind: ClipKind.Image } row
+                && ReferenceEquals(cell.Slot, Display.Slots[index])
                 && ReferenceEquals(cell.Content, row) && ReferenceEquals(cell.DataContext, row)
                 && cell.Visibility == Visibility.Visible && Display.ContainsRow(row))
+            {
+                rows ??= new HashSet<ClipItemViewModel>(ReferenceEqualityComparer.Instance);
                 rows.Add(row);
+            }
         // Only pre-existing physical consumers survive a synchronous slot permutation. Scratch
         // discoveries never enlarge this set, and it is settled before the viewport update ends.
         _thumbnailRebindRows = rows;
@@ -243,17 +248,24 @@ public sealed class FlatHistoryListBox : ListBox
         // belongs to the row, so one departing cell must not cancel the other consumer.
         if (!_closed && !ThumbnailUpdatesStopped)
         {
-            for (var index = 0; index < Display.Slots.Count; index++)
-                if (ItemContainerGenerator.ContainerFromIndex(index) is FlatHistoryListBoxItem cell
-                    && !ReferenceEquals(cell, departing) && cell.ThumbnailAttachmentActive
-                    && ReferenceEquals(cell.OwnerList, this) && ReferenceEquals(cell.Slot, Display.Slots[index])
-                    && ReferenceEquals(cell.Slot.Row, row) && ReferenceEquals(cell.Content, row)
-                    && ReferenceEquals(cell.DataContext, row) && cell.Visibility == Visibility.Visible)
-                    return;
             if (_thumbnailRebindRows?.Contains(row) == true
                 && _thumbnailRebindPublication == Display.PublicationVersion && Display.ContainsRow(row)) return;
+            if (row.HistorySlotCount != 0 && HasOtherThumbnailConsumer(row, departing)) return;
         }
         row.SuspendVisibleThumbnail();
+    }
+
+    private bool HasOtherThumbnailConsumer(ClipItemViewModel row, FlatHistoryListBoxItem? departing)
+    {
+        for (var index = 0; index < Display.Slots.Count; index++)
+            if (ReferenceEquals(Display.Slots[index].Row, row)
+                && ItemContainerGenerator.ContainerFromIndex(index) is FlatHistoryListBoxItem cell
+                && !ReferenceEquals(cell, departing) && cell.ThumbnailAttachmentActive
+                && ReferenceEquals(cell.OwnerList, this) && ReferenceEquals(cell.Slot, Display.Slots[index])
+                && ReferenceEquals(cell.Content, row) && ReferenceEquals(cell.DataContext, row)
+                && cell.Visibility == Visibility.Visible)
+                return true;
+        return false;
     }
 
     public ListBoxItem? ContainerFromRow(ClipItemViewModel row)
@@ -295,11 +307,7 @@ public sealed class FlatHistoryListBox : ListBox
     {
         Dispatcher.VerifyAccess();
         if (_closed || Display.IsPublishing || Display.FullRows.Count == 0) return;
-        var row = Display.FullRows[0];
-        if (!Display.ContainsRow(row)) return;
-        SelectedRow = row;
-        ScrollRowIntoView(row);
-        if (IsKeyboardFocusWithin) RequestFocusRow(row);
+        NavigateToRow(Display.FullRows[0], acceptPartiallyVisible: false, requireFocusWithin: true);
     }
 
     private static void OnLogicalItemsSourceChanged(DependencyObject element, DependencyPropertyChangedEventArgs e)
@@ -443,6 +451,7 @@ public sealed class FlatHistoryListBox : ListBox
 
     internal void AttachViewport(HistoryViewportPanel panel)
     {
+        _pendingPageForward = null;
         _viewport = panel;
         if (_pendingScrollRow is { } row)
         {
@@ -451,17 +460,26 @@ public sealed class FlatHistoryListBox : ListBox
         }
     }
 
+    internal bool IsPageSelectionPending(HistoryViewportPanel panel)
+        => ReferenceEquals(_viewport, panel) && _pendingPageForward.HasValue
+            && _pendingPageVersion == Display.PublicationVersion;
+
+    internal void CancelPageSelection(HistoryViewportPanel panel)
+    {
+        if (ReferenceEquals(_viewport, panel)) _pendingPageForward = null;
+    }
+
     internal void OnViewportArranged()
     {
         if (_pendingPageForward is { } forward)
         {
             if (_pendingPageVersion != Display.PublicationVersion) _pendingPageForward = null;
-            else if (!Display.IsPublishing && _viewport?.PageEdgeRow(forward) is { } row)
+            else if (!Display.IsPublishing)
             {
                 // Choose the edge of the actual newly arranged page, not the old slot count.
                 // Clear before callbacks: selection observers may synchronously publish anew.
                 _pendingPageForward = null;
-                FocusRow(row);
+                if (_viewport?.PageEdgeRow(forward) is { } row) FocusRow(row, acceptPartiallyVisible: true);
             }
         }
         if (_pendingFocusRow is not null) QueueFocusAttempt();
@@ -469,6 +487,7 @@ public sealed class FlatHistoryListBox : ListBox
 
     internal void CancelPendingKeyboardNavigation()
     {
+        _navigationVersion++;
         _pendingFocusRow = null;
         _pendingPageForward = null;
     }
@@ -480,13 +499,28 @@ public sealed class FlatHistoryListBox : ListBox
     }
 
     internal void FocusRow(ClipItemViewModel row, bool acceptPartiallyVisible = false)
+        => NavigateToRow(row, acceptPartiallyVisible);
+
+    private void NavigateToRow(ClipItemViewModel row, bool acceptPartiallyVisible, bool requireFocusWithin = false,
+        Key boundary = Key.None)
     {
         if (_closed || Display.IsPublishing || !Display.ContainsRow(row)) return;
+        CancelPendingKeyboardNavigation();
+        var navigation = _navigationVersion;
+        var publication = Display.PublicationVersion;
         SelectedRow = row;
-        if (acceptPartiallyVisible && _viewport is { } viewport)
-            viewport.BringNodeIntoView(Display.NodeIndexOfRow(row), acceptPartiallyVisible: true);
+        if (!IsCurrent()) return;
+        if (_viewport is { } viewport)
+        {
+            if (boundary == Key.Home) viewport.SetVerticalOffset(0);
+            else if (boundary == Key.End) viewport.SetVerticalOffset(double.PositiveInfinity);
+            else viewport.BringNodeIntoView(Display.NodeIndexOfRow(row), acceptPartiallyVisible);
+        }
         else ScrollRowIntoView(row);
-        RequestFocusRow(row);
+        if ((!requireFocusWithin || IsKeyboardFocusWithin) && IsCurrent()) RequestFocusRow(row);
+
+        bool IsCurrent() => !_closed && navigation == _navigationVersion && publication == Display.PublicationVersion
+            && !Display.IsPublishing && ReferenceEquals(SelectedRow, row) && Display.ContainsRow(row);
     }
 
     private void RequestFocusRow(ClipItemViewModel row)
@@ -547,19 +581,20 @@ public sealed class FlatHistoryListBox : ListBox
         var selected = current is not null ? Display.RowIndexOf(current) : -1;
         if (e.Key is Key.PageDown or Key.PageUp && _viewport is { } viewport)
         {
-            _pendingPageForward = null;
             var forward = e.Key == Key.PageDown;
-            if (viewport.PageEdgeRow(forward) is { } edge)
+            var edge = viewport.PageEdgeRow(forward);
+            if (edge is not null && !ReferenceEquals(current, edge)) FocusRow(edge, acceptPartiallyVisible: true);
+            else
             {
-                if (!ReferenceEquals(current, edge)) FocusRow(edge);
-                else
+                CancelPendingKeyboardNavigation();
+                var navigation = _navigationVersion;
+                _pendingPageForward = forward;
+                _pendingPageVersion = Display.PublicationVersion;
+                viewport.ScrollPage(forward, keyboard: true);
+                if (viewport.IsMeasureValid && navigation == _navigationVersion && _pendingPageForward.HasValue)
                 {
-                    // Native ListBox first moves to the current page edge. Only a key
-                    // from that edge scrolls a page, then selects its new edge after layout.
-                    _pendingPageForward = forward;
-                    _pendingPageVersion = Display.PublicationVersion;
-                    if (forward) viewport.PageDown();
-                    else viewport.PageUp();
+                    _pendingPageForward = null;
+                    if (edge is not null) FocusRow(edge, acceptPartiallyVisible: true);
                 }
             }
             e.Handled = true;
@@ -575,12 +610,7 @@ public sealed class FlatHistoryListBox : ListBox
         };
         if (target is not null && Display.ContainsRow(target))
         {
-            _pendingPageForward = null;
-            FocusRow(target, acceptPartiallyVisible: e.Key is Key.Up or Key.Down);
-            // Native Home exposes the leading header as well as selecting the first row.
-            // End aligns the real tail, independent of which slot used to hold focus.
-            if (e.Key == Key.Home) _viewport?.SetVerticalOffset(0);
-            else if (e.Key == Key.End) _viewport?.SetVerticalOffset(double.PositiveInfinity);
+            NavigateToRow(target, acceptPartiallyVisible: e.Key is Key.Up or Key.Down, boundary: e.Key);
             e.Handled = true;
             return;
         }
@@ -601,7 +631,7 @@ public sealed class FlatHistoryListBox : ListBox
     private static PointerRowIdentity IdentityOf(ClipItemViewModel row, long revision)
         => new(row.Id, row.Model.Hash, row.Model.UpdatedAt, row.Model.IsPinned, row.Model.CollectionId, revision);
 
-    private PointerSelectionTarget? PointerTargetFromSource(object? source)
+    internal PointerSelectionTarget? PointerTargetFromSource(object? source)
     {
         var cell = CellFromInput(source);
         if (cell?.Slot is not { Row: { } row } slot) return null;
@@ -609,7 +639,7 @@ public sealed class FlatHistoryListBox : ListBox
             slot.BindingVersion, Display.PublicationVersion);
     }
 
-    private bool IsCurrentPointerTarget(PointerSelectionTarget target)
+    internal bool IsCurrentPointerTarget(PointerSelectionTarget target)
         => IsHistoryInteractionReady && !_closed && !Display.IsPublishing && target.Row is ClipItemViewModel row
             && target.Element is FlatHistoryListBoxItem { Slot: { } slot } cell
             && ReferenceEquals(cell.OwnerList, this) && ReferenceEquals(slot.Row, row)
@@ -739,8 +769,9 @@ internal sealed class FlatHistoryListBoxItem : ListBoxItem
         // Content can outlive the attachment when WPF delivers a queued callback.
         if (!ThumbnailAttachmentActive
             || OwnerList is not { IsDisplayClosed: false, ThumbnailUpdatesStopped: false } owner
-            || Slot is not { Content: ClipItemViewModel row }
+            || Slot is not { Content: ClipItemViewModel { DeferThumbnailStart: false } row }
             || !ReferenceEquals(Content, row) || !ReferenceEquals(DataContext, row)) return;
+        if (row.TryResumeNonImage()) return;
         var width = ActualWidth > 0 ? Math.Max(1, ActualWidth - 32) : 420;
         var height = owner.ActualHeight > 0 ? Math.Max(96, owner.ActualHeight * .75) : 480;
         row.ResumeVisibleThumbnail(width, height, VisualTreeHelper.GetDpi(this), explicitEntry,
@@ -765,13 +796,14 @@ internal sealed class FlatHistoryListBoxItem : ListBoxItem
 
     private void OnSlotChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(RowSlot.Content)) RefreshPresentation();
+        if (e.PropertyName == nameof(RowSlot.Content)) RefreshPresentation(slotChanged: true);
     }
 
-    internal void RefreshPresentation()
+    internal void RefreshPresentation(bool slotChanged = false)
     {
         if (OwnerList is not { } owner || Slot is not { } slot) return;
         var content = slot.Content;
+        var sameRole = slotChanged && _lastContent is not null && content is not null && _presentedClipRole == slot.IsClip;
         if (!ReferenceEquals(_lastContent, content))
         {
             if (_lastContent is ClipItemViewModel old)
@@ -789,7 +821,7 @@ internal sealed class FlatHistoryListBoxItem : ListBoxItem
         // A real clip/header role change still tears down typed commands before rebinding.
         var changesRole = !slot.IsPadding && _presentedClipRole != slot.IsClip;
         if (changesRole || _presentedClipRole is null) SetValue(TemplateProperty, null);
-        if (!slot.IsPadding)
+        if (!sameRole && !slot.IsPadding)
         {
             SetCurrentValue(StyleProperty, slot.IsClip ? owner.ItemContainerStyle : owner.HeaderContainerStyle);
             SetCurrentValue(ContentTemplateProperty, slot.IsClip ? owner.ItemTemplate : owner.HeaderTemplate);
@@ -797,12 +829,15 @@ internal sealed class FlatHistoryListBoxItem : ListBoxItem
         }
         SetCurrentValue(ContentProperty, content);
         SetCurrentValue(DataContextProperty, content);
-        SetCurrentValue(VisibilityProperty, slot.IsPadding ? Visibility.Collapsed : Visibility.Visible);
-        SetCurrentValue(IsHitTestVisibleProperty, !slot.IsPadding);
-        SetCurrentValue(FocusableProperty, slot.IsClip);
-        SetCurrentValue(IsTabStopProperty, slot.IsClip);
-        SetCurrentValue(CursorProperty, slot.IsClip ? Cursors.Hand : Cursors.Arrow);
-        if (changesRole && !slot.IsPadding) ClearValue(TemplateProperty);
+        if (!sameRole)
+        {
+            SetCurrentValue(VisibilityProperty, slot.IsPadding ? Visibility.Collapsed : Visibility.Visible);
+            SetCurrentValue(IsHitTestVisibleProperty, !slot.IsPadding);
+            SetCurrentValue(FocusableProperty, slot.IsClip);
+            SetCurrentValue(IsTabStopProperty, slot.IsClip);
+            SetCurrentValue(CursorProperty, slot.IsClip ? Cursors.Hand : Cursors.Arrow);
+            if (changesRole) ClearValue(TemplateProperty);
+        }
         RefreshVisibleThumbnail(explicitEntry: true);
         if (UIElementAutomationPeer.FromElement(this) is FlatHistoryRowVisualAutomationPeer peer)
             peer.RefreshSemanticOwner();

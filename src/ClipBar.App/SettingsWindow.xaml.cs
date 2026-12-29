@@ -412,6 +412,12 @@ public partial class SettingsWindow : Window
     protected override void OnClosing(CancelEventArgs e)
     {
         base.OnClosing(e);
+        if (_saveInProgress)
+        {
+            e.Cancel = true;
+            ShowStatus(L.Get("Settings.SaveInProgress"));
+            return;
+        }
         if (e.Cancel || PendingCloseMessage is not { } message)
         {
             return;
@@ -488,6 +494,11 @@ public partial class SettingsWindow : Window
         }
 
         var candidate = Normalize(BuildCandidate()!);
+        if (!HotkeyService.TryParse(candidate.Hotkey, out _, out _, out var shortcutError))
+        {
+            FocusValidationField(shortcutError, GeneralCategory, HotkeyBox);
+            return false;
+        }
         _saveInProgress = true;
         SaveButton.IsEnabled = false;
         ApplyButton.IsEnabled = false;
@@ -523,6 +534,22 @@ public partial class SettingsWindow : Window
         return true;
     }
 
+    internal void RestorePendingSave(AppSettings pending)
+    {
+        FillForm(pending.Clone().Normalize());
+        UpdateApplyButton();
+        ShowStatus(L.Get("Settings.RetentionResumeDraft"));
+    }
+
+    internal void DisableStartupDuringFallback()
+    {
+        var reason = L.Get("Startup.ProfileUnavailable");
+        StartWithWindowsCheck.IsEnabled = false;
+        StartWithWindowsCheck.ToolTip = reason;
+        System.Windows.Controls.ToolTipService.SetShowOnDisabled(StartWithWindowsCheck, true);
+        System.Windows.Automation.AutomationProperties.SetHelpText(StartWithWindowsCheck, reason);
+    }
+
     internal void RefreshLanguageRestartNotice()
     {
         RequiresLanguageRestart = AppSettings.CanonicalLanguage(_persistedLanguage()) != L.CurrentLanguage;
@@ -551,12 +578,7 @@ public partial class SettingsWindow : Window
         // Geometry is not a form field, and it moves under this window while it is open (the
         // panel saves on hide). Align the baseline with the live values so a stale snapshot can
         // neither fake a dirty form nor overwrite newer geometry on save.
-        _applied.HasPanelPosition = candidate.HasPanelPosition;
-        _applied.PanelPositionInPixels = candidate.PanelPositionInPixels;
-        _applied.PanelLeft = candidate.PanelLeft;
-        _applied.PanelTop = candidate.PanelTop;
-        _applied.PanelWidth = candidate.PanelWidth;
-        _applied.PanelHeight = candidate.PanelHeight;
+        SettingsSaveCoordinator.CopyPanelGeometry(candidate, _applied);
 
         candidate.Hotkey = HotkeyBox.Text.Trim();
         candidate.MaxItems = maxItems;

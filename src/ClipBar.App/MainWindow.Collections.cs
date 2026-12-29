@@ -38,12 +38,6 @@ public partial class MainWindow
         catch (Exception exception) { ReportMutationFailure(exception); }
     }
 
-    private void ManageCollections_Click(object sender, RoutedEventArgs args)
-    {
-        args.Handled = true;
-        OpenCollectionManager();
-    }
-
     private void CollectionItem_Click(object sender, RoutedEventArgs args)
     {
         args.Handled = true;
@@ -55,7 +49,7 @@ public partial class MainWindow
     /// <summary>Called by the main right-click builder, with the right-clicked id already captured.</summary>
     private IEnumerable<TrayMenuEntry> BuildCollectionItemMenuEntries(string capturedClipId)
     {
-        var expectedCollectionId = ViewModel.Items.FirstOrDefault(row => row.Id == capturedClipId)?.CollectionId;
+        var expectedCollectionId = ViewModel.FindCurrentItem(capturedClipId)?.CollectionId;
         var entries = new List<TrayMenuEntry>
         {
             TrayMenuEntry.Separator(),

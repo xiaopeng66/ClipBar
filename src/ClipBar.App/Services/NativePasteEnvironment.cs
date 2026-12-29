@@ -7,6 +7,7 @@ namespace ClipBar.App.Services;
 internal sealed class NativePasteEnvironment : IPasteHandoffEnvironment
 {
     private const uint RootAncestor = 2;
+    private const int WindowStyleIndex = -16;
     private const uint TokenQuery = 0x0008;
     private const uint ProcessQueryLimitedInformation = 0x1000;
     private const int TokenIntegrityLevel = 25;
@@ -76,10 +77,17 @@ internal sealed class NativePasteEnvironment : IPasteHandoffEnvironment
     {
         var focusThread = NativeMethods.GetWindowThreadProcessId(focus, out var focusProcess);
         var focusClass = NativeMethods.ClassNameOf(focus);
-        return focusProcess == processId && focusThread == threadId && PasteTarget.IsSupportedFocusClass(focusClass)
-            && NativeMethods.IsWindow(focus) && IsWindowVisible(focus) && IsWindowEnabled(focus)
-            && NativeMethods.GetAncestor(focus, RootAncestor) == root
-            ? new(focus, focusProcess, focusThread, focusClass) : default;
+        if (!PasteTarget.IsVerifiedNativeInputSurface(focus, root, focusProcess, processId,
+                focusThread, threadId, focusClass)
+            || !NativeMethods.IsWindow(focus) || !IsWindowVisible(focus) || !IsWindowEnabled(focus)
+            || NativeMethods.GetAncestor(focus, RootAncestor) != root) return default;
+
+        var identity = new PasteFocusIdentity(focus, focusProcess, focusThread, focusClass);
+        if (!PasteTarget.IsNativeEditClass(focusClass)) return identity;
+
+        var style = NativeMethods.GetWindowLongPtr(focus, WindowStyleIndex);
+        if (style == IntPtr.Zero && Marshal.GetLastPInvokeError() != 0) return default;
+        return identity.WithEditStyle(style.ToInt64());
     }
 
     public bool IsCapturedFieldPresent(PasteTargetIdentity target)
@@ -119,6 +127,17 @@ internal sealed class NativePasteEnvironment : IPasteHandoffEnvironment
             && NativeMethods.GetForegroundWindow() == target.Window ? input : default;
     }
 
+    internal static System.Windows.Point? ReadInputCaret(PasteTargetIdentity target)
+    {
+        if (!PasteTarget.HasVerifiedFocus(target) || NativeMethods.GetForegroundWindow() != target.Window
+            || !TryReadGuiThread(target.ThreadId, out var info) || info.Active != target.Window
+            || info.Focus != target.Focus.Window || info.Caret != info.Focus) return null;
+        var rect = info.CaretRect;
+        if (rect.Bottom <= rect.Top || rect.Right < rect.Left) return null;
+        var point = new NativeMethods.Point(rect.Left, (int)(((long)rect.Top + rect.Bottom) / 2));
+        return ClientToScreen(info.Caret, ref point) ? new(point.X, point.Y) : null;
+    }
+
     private static string? TryGetProcessName(uint processId)
     {
         if (processId == 0) return null;
@@ -137,7 +156,7 @@ internal sealed class NativePasteEnvironment : IPasteHandoffEnvironment
     public PasteWindowSnapshot Snapshot(IntPtr window) => SnapshotWindow(window);
     public IntPtr ForegroundWindow => NativeMethods.GetForegroundWindow();
     public uint ClipboardSequence => NativeMethods.GetClipboardSequenceNumber();
-    public bool OtherKeysDown => NativeMethods.IsAnyOtherKeyDown()
+    public bool OtherKeysDown => NativeMethods.IsAnyOtherKeyDown(GetAsyncKeyState)
         || NativeMethods.IsKeyPhysicallyDown(GetAsyncKeyState(0x11)); // Also wait for the hotkey's Ctrl.
 
     public PasteIntegrityStatus CheckIntegrity(IntPtr window)
@@ -232,6 +251,8 @@ internal sealed class NativePasteEnvironment : IPasteHandoffEnvironment
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetGUIThreadInfo(uint threadId, ref GuiThreadInfo info);
+    [DllImport("user32.dll")]
+    private static extern bool ClientToScreen(IntPtr window, ref NativeMethods.Point point);
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool IsWindowVisible(IntPtr window);

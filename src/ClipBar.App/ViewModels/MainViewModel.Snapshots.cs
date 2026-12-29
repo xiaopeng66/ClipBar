@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Windows.Data;
@@ -18,7 +19,7 @@ public sealed partial class MainViewModel
     private enum PageDirection { Current, First, Prev, Next, Last }
     private enum PageSlot { First, Relative, Last }
     private readonly record struct SnapshotKey(ClipFilter Filter, PageSlot Slot);
-    private sealed record PagePosition(PageDirection Direction, HistoryPage? Basis = null);
+    private readonly record struct PagePosition(PageDirection Direction, HistoryPage? Basis = null);
     private static readonly PagePosition FirstPage = new(PageDirection.First);
 
     // One bounded cache: retain each type's first page and only the current non-first page.
@@ -30,6 +31,12 @@ public sealed partial class MainViewModel
     private SnapshotContext? _snapshotContext;
     private QueryContext? _queryContext;
     private FilterSnapshot? _activeSnapshot;
+    private bool _activeViewReusable;
+    private bool _itemsViewNotificationPending;
+    private int _publishedMatchCount;
+    private bool _matchCountPending;
+    private bool _matchTooltipPending;
+    private SourceOption? _sourceDuringReset;
     private SnapshotMetadata? _metadataCache;
     private SnapshotMetadata? _publishedMetadata;
     private long _dataRevision;
@@ -122,17 +129,18 @@ public sealed partial class MainViewModel
     private sealed record SnapshotMetadata(IReadOnlyList<ClipCollection> Collections, int Total,
         IReadOnlyDictionary<string, string> Names);
     private sealed record QuerySnapshot(HistoryPage Page, SnapshotMetadata Metadata, IReadOnlyList<string?>? SourceNames);
+    private readonly record struct SnapshotSources(SourceOption[] Options, SourceOption? Selected);
     private sealed record SnapshotData(QuerySnapshot Query, ClipItemViewModel.PreparedItem[] Rows,
-        SourceOption[] Sources, DateTime ValidUntil, TimeEntry[] Times, DateTime DisplayAt);
+        SnapshotSources Sources, DateTime ValidUntil, TimeEntry[] Times, DateTime DisplayAt);
     private sealed record TimeEntry(string Id, long UpdatedAt, string Source, DateTime ValidUntil);
     private sealed record TimeRefresh(TimeEntry[] Times, List<(string Id, string Subtitle)> Updates,
         DateTime ValidUntil);
     private sealed record SnapshotBuild(List<ClipItemViewModel> Rows,
         Dictionary<string, ClipItemViewModel> ById, FilterSnapshot? Incremental,
-        List<(ClipItemViewModel Row, ClipItemViewModel.PreparedItem Item)> Updates,
+        List<int> UpdateIndices,
         List<ClipItemViewModel> NewRows);
-    private sealed record FilterSnapshot(ClipFilter Filter, SnapshotContext Context, HistoryItems Rows,
-        ICollectionView View, Dictionary<string, ClipItemViewModel> ById, SourceOption[] Sources,
+    private sealed record FilterSnapshot(ClipFilter Filter, SnapshotContext Context, ObservableCollection<ClipItemViewModel> Rows,
+        ICollectionView View, Dictionary<string, ClipItemViewModel> ById, SnapshotSources Sources,
         SnapshotMetadata Metadata, DateTime ValidUntil, TimeEntry[] Times, DateTime DisplayAt,
         HistoryPage Page);
 
@@ -184,13 +192,18 @@ public sealed partial class MainViewModel
         OnPropertyChanged(nameof(IsHistoryEmptyStateVisible));
     }
 
+    private static readonly PropertyChangedEventArgs[] HistoryPageChanges =
+    [
+        new(nameof(IsHistoryLoading)), new(nameof(CanInteractWithHistory)), new(nameof(HistoryPageNumber)),
+        new(nameof(HasPreviousHistoryPage)), new(nameof(HasNextHistoryPage)), new(nameof(HasHistoryPages))
+    ];
+
     private void NotifyHistoryPageCommands()
     {
         var version = _refreshVersion;
         if (IsEmpty) NotifyHistoryEmptyState(version);
         if (version != _refreshVersion) return;
-        foreach (var property in new[] { nameof(IsHistoryLoading), nameof(CanInteractWithHistory),
-            nameof(HistoryPageNumber), nameof(HasPreviousHistoryPage), nameof(HasNextHistoryPage), nameof(HasHistoryPages) })
+        foreach (var property in HistoryPageChanges)
         {
             OnPropertyChanged(property);
             if (version != _refreshVersion) return;
@@ -209,6 +222,8 @@ public sealed partial class MainViewModel
     /// <summary>Fence every outstanding result when the panel hides or exits, including ignoring providers.</summary>
     public void CancelHistoryRefresh()
     {
+        _sourceIntent++;
+        _filterIntent++;
         Interlocked.Increment(ref _refreshVersion);
         var previous = _refreshCts;
         _refreshCts = null;
@@ -294,6 +309,7 @@ public sealed partial class MainViewModel
                 display.Language, display.Culture.Name, display.TimeZone.Id, display.Now.Date);
             var queryContext = new QueryContext(scope, pageRepository is null ? null : context.Source);
             ObserveHistory(version, "Requested", position, filter, context.Source);
+            if (version != _refreshVersion) CheckCurrent();
             if (_queryContext != queryContext)
             {
                 _querySnapshots.Clear();
@@ -349,6 +365,7 @@ public sealed partial class MainViewModel
                     _snapshots[key] = cached;
                 }
                 ObserveHistory(version, "CacheHit", position, filter, context.Source, cached.Rows.Count);
+                CheckCurrent();
                 PublishSnapshot(cached, version);
                 if (version == Volatile.Read(ref _refreshVersion))
                     Volatile.Write(ref _refreshFailureReported, 0);
@@ -428,10 +445,10 @@ public sealed partial class MainViewModel
             }
             _knownHistoryStamp = data.Query.Page.DataStamp;
             _metadataCache = data.Query.Metadata;
-            _querySnapshots[key] = data.Query;
+            if (slot == PageSlot.First) _querySnapshots[key] = data.Query;
             if (data.Query.SourceNames is { } names) _historySources[filter] = names;
             ObserveHistory(version, "BuildStarted", position, filter, context.Source, data.Rows.Length);
-            var build = await BuildSnapshotAsync(filter, context, data, CheckCurrent, version).ConfigureAwait(true);
+            var build = await BuildSnapshotAsync(filter, data, CheckCurrent, version).ConfigureAwait(true);
             ObserveHistory(version, "BuildCompleted", position, filter, context.Source, build.Rows.Count);
             CheckCurrent();
             // External cancellation cannot split this synchronous commit, but row/collection
@@ -507,9 +524,13 @@ public sealed partial class MainViewModel
         ClipItemViewModel.DisplayContext display, CancellationToken token)
     {
         var models = query.Page.Items;
-        var rows = new List<ClipItemViewModel.PreparedItem>(models.Count);
-        var times = new List<TimeEntry>(models.Count);
+        var capacity = models.Count;
+        var rows = capacity == 0 ? [] : new ClipItemViewModel.PreparedItem[capacity];
+        var times = capacity == 0 ? [] : new TimeEntry[capacity];
+        var count = 0;
         var sources = new Dictionary<string, SourceOption>(StringComparer.OrdinalIgnoreCase);
+        (string? Raw, string Id, string Label)? previousSource = null;
+        var formatter = new ClipItemViewModel.RowFormatter(display);
         var validUntil = display.NextDayUtc;
         if (query.SourceNames is { } names)
         {
@@ -525,26 +546,35 @@ public sealed partial class MainViewModel
             var source = AddSource(model.SourceApp);
             if (!string.IsNullOrEmpty(context.Source) && context.Source != SourceAllId
                 && !string.Equals(source.Id, context.Source, StringComparison.OrdinalIgnoreCase)) continue;
-            var copy = ClipItemViewModel.CopyModel(model);
-            var prepared = ClipItemViewModel.Prepare(copy, display, source.Label,
+            var copy = model.Clone();
+            var prepared = formatter.Prepare(copy, source.Label,
                 copy.CollectionId is { } folder ? query.Metadata.Names.GetValueOrDefault(folder) : null);
-            rows.Add(prepared);
-            times.Add(new TimeEntry(copy.Id, copy.UpdatedAt, source.Label, prepared.ValidUntil));
+            rows[count] = prepared;
+            times[count] = new TimeEntry(copy.Id, copy.UpdatedAt, source.Label, prepared.ValidUntil);
+            count++;
             if (prepared.ValidUntil < validUntil) validUntil = prepared.ValidUntil;
         }
-        var options = sources.Values.OrderBy(option => option.Label, StringComparer.Create(display.Culture, true)).ToList();
-        options.Insert(0, new SourceOption(SourceAllId, display.SourceAll));
-        return new SnapshotData(query, rows.ToArray(), options.ToArray(), validUntil,
-            times.ToArray(), display.UtcNow);
-
-        SourceOption AddSource(string? storedName)
+        if (count != capacity)
         {
+            rows = count == 0 ? [] : rows[..count];
+            times = count == 0 ? [] : times[..count];
+        }
+        var options = sources.Values.OrderBy(option => option.Label, StringComparer.Create(display.Culture, true))
+            .Prepend(new SourceOption(SourceAllId, display.SourceAll)).ToArray();
+        var selected = context.Source == SourceAllId ? options[0] : sources.GetValueOrDefault(context.Source);
+        var choices = new SnapshotSources(options, selected?.Id == context.Source ? selected : null);
+        return new SnapshotData(query, rows, choices, validUntil, times, display.UtcNow);
+
+        (string Id, string Label) AddSource(string? storedName)
+        {
+            if (previousSource is { } previous && previous.Raw == storedName) return (previous.Id, previous.Label);
             var name = HistorySource.NormalizeName(storedName);
             var identity = HistorySource.IdentityOfName(name);
-            if (sources.TryGetValue(identity, out var option)) return option;
-            option = new SourceOption(identity, FormatSourceName(name, display.SourceUnknown));
-            sources.Add(identity, option);
-            return option;
+            sources.TryGetValue(identity, out var option);
+            var label = FormatSourceName(name, display.SourceUnknown, option?.Label);
+            if (option is null) sources.Add(identity, new SourceOption(identity, label));
+            previousSource = (storedName, identity, label);
+            return (identity, label);
         }
     }
 
@@ -553,6 +583,7 @@ public sealed partial class MainViewModel
     {
         var times = (TimeEntry[])snapshot.Times.Clone();
         var updates = new List<(string, string)>();
+        var formatter = new ClipItemViewModel.RowFormatter(display);
         var validUntil = display.NextDayUtc;
         for (var index = 0; index < times.Length; index++)
         {
@@ -560,8 +591,8 @@ public sealed partial class MainViewModel
             var entry = times[index];
             if (display.UtcNow >= entry.ValidUntil || display.UtcNow < snapshot.DisplayAt)
             {
-                var time = ClipItemViewModel.RelativeTime(entry.UpdatedAt, display, out var deadline);
-                updates.Add((entry.Id, entry.Source + " · " + time));
+                var subtitle = formatter.Subtitle(entry.UpdatedAt, entry.Source, out var deadline, out _);
+                updates.Add((entry.Id, subtitle));
                 entry = entry with { ValidUntil = deadline };
                 times[index] = entry;
             }
@@ -570,42 +601,49 @@ public sealed partial class MainViewModel
         return new TimeRefresh(times, updates, validUntil);
     }
 
-    private async Task<SnapshotBuild> BuildSnapshotAsync(ClipFilter filter, SnapshotContext context,
-        SnapshotData data, Action checkCurrent, int generation)
+    private static bool CanReuseRows(FilterSnapshot old, SnapshotData data, List<ClipItemViewModel> desired,
+        Dictionary<string, ClipItemViewModel> byId)
     {
         const int maxIncrementalChanges = 32;
-        var old = _activeSnapshot;
-        var incremental = old is not null && old.Filter == filter
-            && old.Page.PageNumber == data.Query.Page.PageNumber;
-        var desiredIds = new HashSet<string>(data.Rows.Select(row => row.Model.Id), StringComparer.Ordinal);
+        if (old.Rows.Count != old.ById.Count || Math.Abs(old.Rows.Count - desired.Count) > maxIncrementalChanges)
+            return false;
+        var previous = 0;
         var changes = 0;
-        if (incremental)
+        for (var index = 0; index < desired.Count; index++)
         {
-            changes = old!.Rows.Count(row => !desiredIds.Contains(row.Id));
-            foreach (var row in data.Rows)
+            var row = desired[index];
+            if (previous == old.Rows.Count || !ReferenceEquals(old.Rows[previous], row))
             {
-                if (!old.ById.TryGetValue(row.Model.Id, out var current)) changes++;
-                else if (current.NeedsRegroup(row)) { incremental = false; break; }
+                if (!old.ById.ContainsKey(row.Id))
+                {
+                    if (++changes > maxIncrementalChanges) return false;
+                    continue;
+                }
+                while (previous < old.Rows.Count && !byId.ContainsKey(old.Rows[previous].Id))
+                {
+                    if (++changes > maxIncrementalChanges) return false;
+                    previous++;
+                }
+                if (previous == old.Rows.Count || !ReferenceEquals(old.Rows[previous], row)) return false;
             }
-            incremental &= changes <= maxIncrementalChanges;
-            if (incremental)
-            {
-                // Add/remove-only captures keep the current view and scroll. A large reorder is
-                // built off-screen rather than using quadratic IndexOf/Move or a grouped Reset.
-                incremental = old!.Rows.Where(row => desiredIds.Contains(row.Id)).Select(row => row.Id)
-                    .SequenceEqual(data.Rows.Where(row => old.ById.ContainsKey(row.Model.Id)).Select(row => row.Model.Id));
-            }
+            if (row.NeedsRegroup(data.Rows[index])) return false;
+            previous++;
         }
+        return changes + old.Rows.Count - previous <= maxIncrementalChanges;
+    }
 
+    private async Task<SnapshotBuild> BuildSnapshotAsync(ClipFilter filter, SnapshotData data,
+        Action checkCurrent, int generation)
+    {
         var byId = new Dictionary<string, ClipItemViewModel>(data.Rows.Length, StringComparer.Ordinal);
         var desired = new List<ClipItemViewModel>(data.Rows.Length);
-        var updates = new List<(ClipItemViewModel, ClipItemViewModel.PreparedItem)>();
+        var updateIndices = new List<int>();
         var newRows = new List<ClipItemViewModel>();
         var batch = Stopwatch.StartNew();
         foreach (var prepared in data.Rows)
         {
             checkCurrent();
-            if (_rowCache.TryGetValue(prepared.Model.Id, out var row)) updates.Add((row, prepared));
+            if (_rowCache.TryGetValue(prepared.Model.Id, out var row)) updateIndices.Add(desired.Count);
             else
             {
                 row = new ClipItemViewModel(prepared, _imagePreviewMode);
@@ -630,17 +668,22 @@ public sealed partial class MainViewModel
             }
         }
         checkCurrent();
-        return new SnapshotBuild(desired, byId, incremental ? old : null, updates, newRows);
+        var old = _activeViewReusable ? _activeSnapshot : null;
+        var incremental = old is not null && old.Filter == filter && old.Page.PageNumber == data.Query.Page.PageNumber
+            && CanReuseRows(old, data, desired, byId);
+        return new SnapshotBuild(desired, byId, incremental ? old : null, updateIndices, newRows);
     }
 
     private FilterSnapshot CommitSnapshot(ClipFilter filter, SnapshotContext context,
         SnapshotData data, SnapshotBuild build, Action checkCurrent)
     {
+        _activeViewReusable = false;
         try
         {
-            foreach (var (row, prepared) in build.Updates)
+            foreach (var index in build.UpdateIndices)
             {
-                row.Update(prepared);
+                var row = build.Rows[index];
+                row.Update(data.Rows[index]);
                 checkCurrent();
                 row.SetImagePreviewMode(_imagePreviewMode);
                 checkCurrent();
@@ -651,7 +694,7 @@ public sealed partial class MainViewModel
                 checkCurrent();
             }
 
-            HistoryItems rows;
+            ObservableCollection<ClipItemViewModel> rows;
             ICollectionView view;
             if (build.Incremental is { } old)
             {
@@ -673,7 +716,7 @@ public sealed partial class MainViewModel
             {
                 // Per-item Add to an already-grouped view is quadratic in WPF. Populate privately,
                 // then group once; this synchronous commit is included in UI occupancy measurements.
-                rows = new HistoryItems(build.Rows);
+                rows = new ObservableCollection<ClipItemViewModel>(build.Rows);
                 view = new ListCollectionView(rows);
                 view.GroupDescriptions.Add(new HistoryGroupDescription());
             }
@@ -693,27 +736,38 @@ public sealed partial class MainViewModel
         }
     }
 
-    private void UpdateSnapshotSources(IReadOnlyList<SourceOption> available, int version)
+    private void UpdateSnapshotSources(SnapshotSources sources, int version)
     {
-        var previous = string.IsNullOrEmpty(SelectedSource) ? SourceAllId : SelectedSource;
-        var options = available.ToList();
-        if (!options.Any(option => option.Id == previous)) options.Add(new(previous, SelectedSourceLabel));
-        if (SourceOptions.SequenceEqual(options)) return;
-        _updatingSources = true;
-        try
+        var available = sources.Options;
+        var selected = sources.Selected ?? SelectedSourceOption;
+        var extra = sources.Selected is null ? selected : null;
+        if (_sources.Count != available.Length + (extra is null ? 0 : 1)
+            || !_sources.SequenceEqual(extra is null ? available : available.Append(extra)))
         {
-            SourceOptions.Clear();
-            if (version != _refreshVersion) return;
-            foreach (var option in options)
+            if (_sources.Count != 0)
             {
-                SourceOptions.Add(option);
+                _sourceDuringReset = IsSourceFiltered ? extra ?? SelectedSourceOption : null;
+                _sources.ResetTo([]);
                 if (version != _refreshVersion) return;
             }
-            SelectedSource = previous;
-            if (version != _refreshVersion) return;
-            OnPropertyChanged(nameof(SelectedSourceLabel));
+            _sourceDuringReset = null;
+            _sources.ResetTo(available, extra);
         }
-        finally { _updatingSources = false; }
+        if (version == _refreshVersion) NotifySelectedSourceLabel(selected);
+    }
+
+    private bool RetainsRows(ObservableCollection<ClipItemViewModel> rows)
+    {
+        foreach (var cached in _snapshots.Values)
+            if (ReferenceEquals(cached.Rows, rows)) return true;
+        return false;
+    }
+
+    private bool IsUnretainedRow(string id)
+    {
+        foreach (var cached in _snapshots.Values)
+            if (cached.ById.ContainsKey(id)) return false;
+        return true;
     }
 
     internal ClipItemViewModel? FindCurrentItem(string id)
@@ -727,10 +781,9 @@ public sealed partial class MainViewModel
             count: snapshot.Rows.Count);
         try
         {
-            var selectedId = SelectedItem?.Id;
             if (!ReferenceEquals(_publishedMetadata, snapshot.Metadata))
             {
-                UpdateCollectionOptions(snapshot.Metadata.Collections, snapshot.Metadata.Total);
+                UpdateCollectionOptions(snapshot.Metadata.Collections, snapshot.Metadata.Total, version);
                 if (version != _refreshVersion) return;
                 _publishedMetadata = snapshot.Metadata;
             }
@@ -741,46 +794,60 @@ public sealed partial class MainViewModel
             // Both backing references change before either notification; consumers never see new
             // Items paired with an old ItemsView. A cached view is not refreshed or reset on return.
             _items = snapshot.Rows;
+            if (_publishedMatchCount != CollectionMatchCount)
+            {
+                _publishedMatchCount = CollectionMatchCount;
+                _matchCountPending = _matchTooltipPending = true;
+            }
+            _itemsViewNotificationPending |= !ReferenceEquals(ItemsView, snapshot.View);
             ItemsView = snapshot.View;
             _activeSnapshot = snapshot;
+            _activeViewReusable = true;
             // A same-collection publication can still replace row content. Notify its consumers so
             // hover and delayed menus cannot outlive that model revision; no collection Reset occurs.
             OnPropertyChanged(nameof(Items));
             if (version != _refreshVersion) return;
-            if (swapped)
+            if (_itemsViewNotificationPending)
             {
+                _itemsViewNotificationPending = false;
                 OnPropertyChanged(nameof(ItemsView));
                 if (version != _refreshVersion) return;
             }
             // Every notification can synchronously publish a newer request, even in this one turn.
-            IsEmpty = Items.Count == 0;
-            if (version != _refreshVersion) return;
-            OnPropertyChanged(nameof(HasHistoryPages));
+            if (SetPublishedValue(version, ref _isEmpty, Items.Count == 0, nameof(IsEmpty)))
+                NotifyHistoryEmptyState(_refreshVersion);
             if (version != _refreshVersion) return;
             var count = SelectedCollectionId is null ? L.Format("History.Count", Items.Count)
                 : L.Format("Favorites.Matches", Items.Count) + " · " + L.Format("Favorites.Total", CollectionTotalCount);
-            CountText = HasHistoryPages ? L.Format("History.PageCount", snapshot.Page.PageNumber, count) : count;
+            if (HasHistoryPages) count = L.Format("History.PageCount", snapshot.Page.PageNumber, count);
+            SetPublishedValue(version, ref _countText, count, nameof(CountText));
             if (version != _refreshVersion) return;
-            OnPropertyChanged(nameof(CollectionMatchCount));
+            if (_matchCountPending)
+            {
+                _matchCountPending = false;
+                OnPropertyChanged(nameof(CollectionMatchCount));
+                if (version != _refreshVersion) return;
+            }
+            if (_matchTooltipPending)
+            {
+                NotifyCollectionTooltip();
+                if (version != _refreshVersion) return;
+            }
+            SetPublishedValue(version, ref _hotkeyText, _settings().Hotkey, nameof(HotkeyText));
             if (version != _refreshVersion) return;
-            OnPropertyChanged(nameof(CollectionFilterTooltip));
-            if (version != _refreshVersion) return;
-            HotkeyText = _settings().Hotkey;
-            if (version != _refreshVersion) return;
-            SelectedItem = selectedId is not null && snapshot.ById.TryGetValue(selectedId, out var selected) ? selected : null;
+            var selected = SelectedItem is { } current ? snapshot.ById.GetValueOrDefault(current.Id) : null;
+            SetPublishedValue(version, ref _selectedItem, selected, nameof(SelectedItem));
             if (version != _refreshVersion) return;
             // Only discarded collections are cleared. Retained type snapshots keep their identity,
             // thumbnails, grouping and subscriptions, and warm switching sends no collection events.
-            if (swapped && !_snapshots.Values.Any(item => ReferenceEquals(item.Rows, previous))) previous.Clear();
+            if (swapped && !RetainsRows(previous)) previous.Clear();
             if (version != _refreshVersion) return;
             if (pruneRows)
             {
-                var retained = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var cached in _snapshots.Values)
-                    retained.UnionWith(cached.ById.Keys);
-                foreach (var id in _rowCache.Keys.Where(id => !retained.Contains(id)).ToArray())
+                foreach (var id in _rowCache.Keys.Where(IsUnretainedRow).ToArray())
                 {
                     _rowCache[id].CancelPendingThumbnail();
+                    if (version != _refreshVersion) return;
                     _rowCache.Remove(id);
                 }
             }

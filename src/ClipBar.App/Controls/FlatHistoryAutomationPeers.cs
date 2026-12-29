@@ -58,6 +58,10 @@ internal sealed class FlatHistoryListBoxAutomationPeer : FrameworkElementAutomat
         return peer;
     }
 
+    internal bool IsCurrentHeader(HistoryDisplayGroup header, HistoryHeaderAutomationPeer peer)
+        => _headers.TryGetValue(header, out var current) && ReferenceEquals(current, peer)
+            && _list.Display.ContainsHeader(header);
+
     internal void OnProjectionOrViewportChanged()
     {
         if (_disposed) return;
@@ -79,6 +83,8 @@ internal sealed class FlatHistoryListBoxAutomationPeer : FrameworkElementAutomat
             if (_list.ItemContainerGenerator.ContainerFromIndex(index) is not FlatHistoryListBoxItem cell) continue;
             if (UIElementAutomationPeer.FromElement(cell) is FlatHistoryRowVisualAutomationPeer visual)
                 visual.RefreshSemanticOwner();
+            else if (cell.Slot?.Row is { } row && _clips.TryGetValue(row, out var clip) && clip.ChildrenQueried)
+                UIElementAutomationPeer.CreatePeerForElement(cell);
         }
     }
 
@@ -227,6 +233,9 @@ internal sealed class HistoryClipAutomationPeer : HistorySemanticAutomationPeer,
     ISelectionItemProvider, IScrollItemProvider, IVirtualizedItemProvider
 {
     private FlatHistoryListBoxItem? _activeCell;
+    private PointerSelectionTarget? _actionTarget;
+    private bool _refreshQueued;
+    internal bool ChildrenQueried { get; private set; }
     private string _lastName;
     private string _lastHelp;
     private string _lastStatus;
@@ -261,11 +270,23 @@ internal sealed class HistoryClipAutomationPeer : HistorySemanticAutomationPeer,
 
     protected override List<AutomationPeer>? GetChildrenCore()
     {
-        if (!IsCurrent || CurrentCell is not FlatHistoryListBoxItem cell) return null;
+        if (!IsCurrent || CurrentCell is not FlatHistoryListBoxItem cell)
+        {
+            ChildrenQueried = true;
+            _actionTarget = null;
+            return null;
+        }
         var visual = UIElementAutomationPeer.CreatePeerForElement(cell) as FlatHistoryRowVisualAutomationPeer;
-        if (visual is null) return null;
+        if (visual is null || List.PointerTargetFromSource(cell) is not { } target || !ReferenceEquals(target.Row, Row)) return null;
         Activate(cell);
-        return visual.VisualChildren();
+        ChildrenQueried = true;
+        var children = visual.VisualChildren();
+        if (children is null) return null;
+        _actionTarget = target;
+        for (var index = 0; index < children.Count; index++)
+            if (children[index] is UIElementAutomationPeer { Owner: HistoryActionButton button })
+                children[index] = button.CreateRowPeer(List, target);
+        return children;
     }
 
     bool ISelectionItemProvider.IsSelected => IsCurrent && ReferenceEquals(List.SelectedRow, Row);
@@ -300,9 +321,14 @@ internal sealed class HistoryClipAutomationPeer : HistorySemanticAutomationPeer,
 
     internal void Activate(FlatHistoryListBoxItem cell)
     {
-        if (ReferenceEquals(_activeCell, cell)) return;
+        if (ReferenceEquals(_activeCell, cell))
+        {
+            if (_actionTarget is { } target && List.PointerTargetFromSource(cell) != target) QueueActionRefresh();
+            return;
+        }
         Deactivate();
         _activeCell = cell;
+        QueueActionRefresh();
         _lastName = Row.AccessibleName;
         _lastHelp = Row.TruncationDescription;
         _lastStatus = Row.Subtitle;
@@ -313,6 +339,17 @@ internal sealed class HistoryClipAutomationPeer : HistorySemanticAutomationPeer,
         if (_activeCell is null) return;
         Row.PropertyChanged -= OnRowChanged;
         _activeCell = null;
+        QueueActionRefresh();
+    }
+    private void QueueActionRefresh()
+    {
+        if (!ChildrenQueried || _refreshQueued || Dispatcher.HasShutdownStarted) return;
+        _refreshQueued = true;
+        Dispatcher.InvokeAsync(() =>
+        {
+            _refreshQueued = false;
+            if (!List.IsDisplayClosed && !List.Display.IsPublishing) ResetChildrenCache();
+        }, System.Windows.Threading.DispatcherPriority.Loaded);
     }
     internal void Deactivate(FlatHistoryListBoxItem cell)
     {
@@ -354,7 +391,7 @@ internal sealed class HistoryHeaderAutomationPeer : HistorySemanticAutomationPee
 {
     private readonly HistoryDisplayGroup _header;
     internal HistoryHeaderAutomationPeer(FlatHistoryListBoxAutomationPeer parent, HistoryDisplayGroup header) : base(parent) => _header = header;
-    protected override bool IsCurrent => List.Display.ContainsHeader(_header);
+    protected override bool IsCurrent => Parent.IsCurrentHeader(_header, this);
     protected override ListBoxItem? CurrentCell => List.ContainerFromHeader(_header);
     protected override string GetClassNameCore() => "HistoryGroupHeader";
     protected override AutomationControlType GetAutomationControlTypeCore() => AutomationControlType.Text;
@@ -424,5 +461,49 @@ internal sealed class FlatHistoryRowVisualAutomationPeer : FrameworkElementAutom
         _clip?.Deactivate(_cell);
         _clip = null;
         EventsSource = null;
+    }
+}
+
+public sealed class HistoryActionButton : Button
+{
+    protected override AutomationPeer OnCreateAutomationPeer() => new ActionPeer(this);
+
+    internal AutomationPeer CreateRowPeer(FlatHistoryListBox owner, PointerSelectionTarget target)
+        => new ActionPeer(this, new RowInvoke(this, owner, target));
+
+    private sealed class ActionPeer(HistoryActionButton button, RowInvoke? bound = null) : ButtonAutomationPeer(button), IInvokeProvider
+    {
+        public override object? GetPattern(PatternInterface patternInterface)
+        {
+            if (patternInterface != PatternInterface.Invoke) return base.GetPattern(patternInterface);
+            if (bound is not null) return bound.IsCurrent() ? bound : null;
+            if (ItemsControl.ContainerFromElement(null, button) is not FlatHistoryListBoxItem { OwnerList: { } owner } cell
+                || owner.PointerTargetFromSource(cell) is not { } target) return null;
+            return new RowInvoke(button, owner, target);
+        }
+
+        void IInvokeProvider.Invoke()
+        {
+            if (GetPattern(PatternInterface.Invoke) is not IInvokeProvider provider) throw new ElementNotAvailableException();
+            provider.Invoke();
+        }
+    }
+
+    private sealed class RowInvoke(HistoryActionButton button, FlatHistoryListBox owner, PointerSelectionTarget target) : IInvokeProvider
+    {
+        internal bool IsCurrent() => owner.IsCurrentPointerTarget(target)
+            && ReferenceEquals(button.DataContext, target.Row)
+            && ReferenceEquals(ItemsControl.ContainerFromElement(null, button), target.Element)
+            && (button.Command is null || ReferenceEquals(button.CommandParameter, target.Row));
+
+        public void Invoke()
+        {
+            if (!button.IsEnabled) throw new ElementNotEnabledException();
+            if (!IsCurrent()) throw new ElementNotAvailableException();
+            button.Dispatcher.InvokeAsync(() =>
+            {
+                if (button.IsEnabled && IsCurrent()) button.OnClick();
+            }, System.Windows.Threading.DispatcherPriority.Input);
+        }
     }
 }

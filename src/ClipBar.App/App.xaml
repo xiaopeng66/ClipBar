@@ -74,8 +74,7 @@
             <converters:FilterAppearanceConverter x:Key="FilterAppearance" />
 
             <Style x:Key="TruncationBadge" TargetType="Border">
-                <Setter Property="Visibility" Value="{Binding IsTruncated, Converter={StaticResource BoolToVisibility}}" />
-                <Setter Property="ToolTip" Value="{Binding TruncationDescription}" />
+                <Setter Property="Visibility" Value="Collapsed" />
                 <Setter Property="Focusable" Value="False" />
                 <Setter Property="Margin" Value="6,0,0,0" />
                 <Setter Property="Padding" Value="4,0" />
@@ -86,6 +85,18 @@
                 <Setter Property="TextElement.Foreground" Value="{DynamicResource TruncationBadgeForegroundBrush}" />
                 <Setter Property="TextElement.FontSize" Value="{x:Static services:AppTypography.MetadataSize}" />
                 <Setter Property="TextElement.FontWeight" Value="{x:Static services:AppTypography.NormalWeight}" />
+                <Style.Triggers>
+                    <DataTrigger Binding="{Binding IsTruncated}" Value="True">
+                        <Setter Property="ToolTip" Value="{Binding TruncationDescription}" />
+                        <Setter Property="Visibility" Value="Visible" />
+                    </DataTrigger>
+                </Style.Triggers>
+            </Style>
+
+            <Style x:Key="ItemActionGlyph" TargetType="ui:SymbolIcon">
+                <Setter Property="FontSize" Value="14" />
+                <Setter Property="DataContext" Value="{x:Null}" />
+                <Setter Property="Foreground" Value="{DynamicResource TextFillColorTertiaryBrush}" />
             </Style>
 
             <Style x:Key="ItemActionButton" TargetType="Button">
@@ -95,9 +106,7 @@
                 <Setter Property="Margin" Value="2,0,0,0" />
                 <Setter Property="Background" Value="Transparent" />
                 <Setter Property="BorderThickness" Value="0" />
-                <!-- Keep layout and Tab navigation, but no invisible mouse targets. -->
-                <Setter Property="Opacity" Value="0" />
-                <Setter Property="IsHitTestVisible" Value="False" />
+                <Setter Property="Opacity" Value="{Binding Opacity, ElementName=ActionLane, FallbackValue=0}" />
                 <Setter Property="Cursor" Value="Hand" />
                 <Setter Property="FocusVisualStyle" Value="{StaticResource AppKeyboardFocus}" />
                 <Setter Property="Template" Value="{StaticResource AppIconButtonTemplate}" />
@@ -105,13 +114,21 @@
                     <Trigger Property="IsKeyboardFocusWithin" Value="True">
                         <Setter Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
                     </Trigger>
-                    <DataTrigger Binding="{Binding IsPointerOver}" Value="True">
+                </Style.Triggers>
+            </Style>
+
+            <Style x:Key="ItemActionLane" TargetType="StackPanel">
+                <!-- Keep layout and Tab navigation, but no invisible mouse targets. -->
+                <Setter Property="Opacity" Value="0" />
+                <Style.Triggers>
+                    <Trigger Property="Opacity" Value="0">
+                        <Setter Property="IsHitTestVisible" Value="False" />
+                    </Trigger>
+                    <DataTrigger Binding="{Binding IsCardHovered}" Value="True">
                         <Setter Property="Opacity" Value="1" />
-                        <Setter Property="IsHitTestVisible" Value="True" />
                     </DataTrigger>
                     <DataTrigger Binding="{Binding Path=(services:ItemActionDisclosure.IsKeyboardDisclosureOpen), RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True">
                         <Setter Property="Opacity" Value="1" />
-                        <Setter Property="IsHitTestVisible" Value="True" />
                     </DataTrigger>
                 </Style.Triggers>
             </Style>

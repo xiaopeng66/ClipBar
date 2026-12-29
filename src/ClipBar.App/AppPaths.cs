@@ -25,6 +25,7 @@ public static class AppPaths
     /// must be set before any other member is used — OnStartup does that first.
     /// </summary>
     public static string DataDirectory { get; private set; } = DefaultDataDirectory;
+    internal static string? StartupDataDirectory { get; private set; }
 
     /// <summary>True while the default location is used, i.e. the legacy-directory migration applies.</summary>
     public static bool IsDefaultLocation { get; private set; } = true;
@@ -51,6 +52,22 @@ public static class AppPaths
     /// </summary>
     public static void Initialize(string? dataDirectory, string? executableDirectory = null)
     {
+        DataDirectory = SelectDataDirectory(
+            dataDirectory, executableDirectory, DefaultDataDirectory, out _initializationWarning, out var requested);
+        StartupDataDirectory = requested;
+        IsDefaultLocation = IsDefaultDataDirectory(DataDirectory);
+        InstanceSuffix = IsDefaultLocation ? string.Empty : InstanceSuffixFor(DataDirectory);
+    }
+
+    internal static string SelectDataDirectory(
+        string? dataDirectory,
+        string? executableDirectory,
+        string defaultDirectory,
+        out Func<string>? warning,
+        out string? requestedDirectory)
+    {
+        warning = null;
+        requestedDirectory = null;
         var target = dataDirectory;
         if (string.IsNullOrWhiteSpace(target)
             && !string.IsNullOrWhiteSpace(executableDirectory)
@@ -61,7 +78,7 @@ public static class AppPaths
 
         if (string.IsNullOrWhiteSpace(target))
         {
-            return;
+            return defaultDirectory;
         }
 
         string fullPath;
@@ -72,41 +89,25 @@ public static class AppPaths
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
             var details = ex.Message;
-            _initializationWarning = () => L.Format("Data.InvalidPath", target, details);
-            return;
+            warning = () => L.Format("Data.InvalidPath", target, details);
+            return defaultDirectory;
         }
+        requestedDirectory = fullPath;
 
-        // A custom directory that cannot be created or written would otherwise fail every later
-        // step (settings, DB, log) with no diagnostics — validate it once, up front (F-05). For
-        // an explicit default path, migrate legacy data before the probe creates an empty target.
-        if (!TryPrepareDataDirectory(fullPath, DefaultDataDirectory, LegacyDataDirectory, out var error))
+        // The default profile is prepared by EnsureCreated, even when explicitly requested.
+        // A probe here would create it before migration or fail before startup can report the error.
+        if (string.Equals(fullPath, NormalizeDataDirectory(defaultDirectory), StringComparison.OrdinalIgnoreCase))
         {
-            _initializationWarning = () => L.Format("Data.Unavailable", fullPath, error);
-            return;
+            return defaultDirectory;
         }
 
-        DataDirectory = fullPath;
-        IsDefaultLocation = IsDefaultDataDirectory(fullPath);
-        InstanceSuffix = IsDefaultLocation ? string.Empty : InstanceSuffixFor(fullPath);
-    }
-
-    /// <summary>Runs the default-profile migration before creating the writable-path probe.</summary>
-    internal static bool TryPrepareDataDirectory(
-        string directory,
-        string defaultDirectory,
-        string legacyDirectory,
-        out string error)
-    {
-        var isDefault = string.Equals(
-            NormalizeDataDirectory(directory),
-            NormalizeDataDirectory(defaultDirectory),
-            StringComparison.OrdinalIgnoreCase);
-        if (isDefault)
+        if (!TryPrepare(fullPath, out var error))
         {
-            MigrateLegacyDataDirectory(directory, legacyDirectory, isDefaultLocation: true);
+            warning = () => L.Format("Data.Unavailable", fullPath, error);
+            return defaultDirectory;
         }
 
-        return TryPrepare(directory, out error);
+        return fullPath;
     }
 
     /// <summary>Creates the directory and proves it is writable with a probe file.</summary>
@@ -189,23 +190,22 @@ public static class AppPaths
     public static string LogPath => Path.Combine(DataDirectory, "app.log");
 
     public static void EnsureCreated()
+        => EnsureCreated(DataDirectory, LegacyDataDirectory, IsDefaultLocation);
+
+    internal static void EnsureCreated(string dataDirectory, string legacyDataDirectory, bool isDefaultLocation)
     {
-        MigrateLegacyDataDirectory();
-        Directory.CreateDirectory(DataDirectory);
-        Directory.CreateDirectory(ImagesDirectory);
+        MigrateLegacyDataDirectory(dataDirectory, legacyDataDirectory, isDefaultLocation);
+        Directory.CreateDirectory(Path.Combine(dataDirectory, "images"));
     }
 
-    private static void MigrateLegacyDataDirectory()
-        => MigrateLegacyDataDirectory(DataDirectory, LegacyDataDirectory, IsDefaultLocation);
-
-    internal static void MigrateLegacyDataDirectory(
+    private static void MigrateLegacyDataDirectory(
         string dataDirectory,
         string legacyDataDirectory,
         bool isDefaultLocation)
     {
         // Only the default location inherits the pre-rename folder; a custom/portable directory
         // must start empty rather than silently stealing %LOCALAPPDATA%\Clipboard11.
-        if (!isDefaultLocation || Directory.Exists(dataDirectory) || !Directory.Exists(legacyDataDirectory))
+        if (!isDefaultLocation || ProfileDirectoryExists(dataDirectory) || !ProfileDirectoryExists(legacyDataDirectory))
         {
             return;
         }
@@ -213,37 +213,47 @@ public static class AppPaths
         try
         {
             // Same volume: the move is instant and keeps every file (db, settings, images,
-            // log, plus any leftovers from an older build). Nothing is deleted — if the move
-            // fails the original stays untouched and ClipBar simply starts fresh.
+            // log, plus any leftovers from an older build).
             Directory.Move(legacyDataDirectory, dataDirectory);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            if (ProfileDirectoryExists(dataDirectory))
+            {
+                return;
+            }
+
+            // Copy into a staging sibling and only then claim the final name: a mid-copy
+            // failure must not leave a half-written target that a retry would skip forever (F-009).
+            var staging = dataDirectory + ".migrating-" + Guid.NewGuid().ToString("N");
             try
             {
-                // Copy into a staging sibling and only then claim the final name: a mid-copy
-                // failure must not leave a half-written target that a retry would skip forever
-                // (F-009).
-                var staging = dataDirectory + ".migrating-" + Guid.NewGuid().ToString("N");
-                try
-                {
-                    CopyDirectory(legacyDataDirectory, staging);
-                    if (!Directory.Exists(dataDirectory))
-                    {
-                        Directory.Move(staging, dataDirectory);
-                    }
-                }
-                finally
-                {
-                    TryDeleteDirectory(staging);
-                }
+                CopyDirectory(legacyDataDirectory, staging);
+                Directory.Move(staging, dataDirectory);
             }
-            catch (DirectoryNotFoundException) when (!Directory.Exists(legacyDataDirectory))
+            catch (Exception copyError) when ((copyError is IOException or UnauthorizedAccessException)
+                                              && ProfileDirectoryExists(dataDirectory))
             {
-                // A parallel launch may have moved the legacy directory after our initial check.
-                // Its target now contains the migrated data, so the losing launch can continue.
+                // A parallel launch has already published the migrated target.
+            }
+            finally
+            {
+                TryDeleteDirectory(staging);
             }
         }
+    }
+
+    private static bool ProfileDirectoryExists(string path)
+    {
+        try
+        {
+            var attributes = File.GetAttributes(path);
+            if ((attributes & FileAttributes.Directory) == 0)
+                throw new IOException("The profile path is occupied by a file.");
+            return true;
+        }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
     }
 
     private static void TryDeleteDirectory(string path)

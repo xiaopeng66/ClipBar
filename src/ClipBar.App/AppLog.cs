@@ -13,10 +13,13 @@ public static class AppLog
     {
         try
         {
-            // EnsureCreated() walks the whole data tree; doing it per line cost an IO hit on
-            // every log entry. Once per process is enough.
             if (!_directoryReady)
             {
+                if (AppPaths.IsDefaultLocation)
+                {
+                    WriteFallback(message);
+                    return;
+                }
                 AppPaths.EnsureCreated();
                 _directoryReady = true;
             }
@@ -37,7 +40,9 @@ public static class AppLog
         }
     }
 
-    private static void WriteFallback(string message)
+    internal static void MarkDataDirectoryReady() => _directoryReady = true;
+
+    internal static void WriteFallback(string message)
     {
         try
         {
@@ -85,7 +90,14 @@ public static class AppLog
     }
 
     public static void Error(string context, Exception exception)
-        => Write($"ERROR {context}: {exception}");
+        => Write($"ERROR {context}: {DescribeError(exception)}");
+
+    internal static string DescribeError(Exception exception)
+    {
+        var native = exception is System.ComponentModel.Win32Exception win32
+            ? $", win32={win32.NativeErrorCode}" : string.Empty;
+        return $"type={exception.GetType().Name}, hresult=0x{exception.HResult:X8}{native}";
+    }
 
     /// <summary>Keeps one previous file so a long-running install cannot fill the disk.</summary>
     private static void RotateIfNeeded()

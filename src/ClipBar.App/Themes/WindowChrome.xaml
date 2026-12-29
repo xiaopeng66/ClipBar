@@ -47,7 +47,7 @@
     </Style>
 
     <ControlTemplate x:Key="AppIconButtonTemplate" TargetType="Button">
-        <Border x:Name="Bg" CornerRadius="{StaticResource AppControlCornerRadius}"
+        <Border x:Name="Bg" DataContext="{x:Null}" CornerRadius="{StaticResource AppControlCornerRadius}"
                 Background="{TemplateBinding Background}">
             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
         </Border>

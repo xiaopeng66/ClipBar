@@ -21,6 +21,7 @@ internal sealed class PanelSessionState(bool holdOpen = false)
     public long Generation { get; private set; }
     public bool IsOpen { get; private set; }
     public bool IsPinned { get; private set; }
+    public long PinRevision { get; private set; }
     public bool HasCompletedShow { get; private set; }
 
     public void BeginShowRequest(long generation)
@@ -70,9 +71,10 @@ internal sealed class PanelSessionState(bool holdOpen = false)
 
     public void SetPinned(bool pinned)
     {
-        if (IsOpen && !_stopped)
+        if (IsOpen && !_stopped && IsPinned != pinned)
         {
             IsPinned = pinned;
+            PinRevision++;
         }
     }
 

@@ -11,12 +11,24 @@ namespace ClipBar.App.Services;
 public readonly record struct TextTargetFacts(
     string? ControlType,
     bool SupportsValue,
-    bool ValueReadOnly,
+    bool? ValueReadOnly,
     bool SupportsText,
-    bool TextReadOnly)
+    bool? TextReadOnly)
 {
     /// <summary>No element at all (nothing under the pointer, or the provider failed).</summary>
     public static TextTargetFacts None => new(null, false, false, false, false);
+    public bool IsEnabled { get; init; } = true;
+    public bool HasGridItemPattern { get; init; }
+    internal FocusedPasteEditability Patterns => new(SupportsValue, ValueReadOnly, SupportsText, TextReadOnly);
+    internal bool IsBlocked => !IsEnabled || Patterns.HasReadOnlyPattern;
+    internal bool CanTryNativeElement => !IsBlocked && !HasGridItemPattern && !SupportsValue && !SupportsText
+        && ControlType is "Window" or "Pane" or "Group" or "Custom" or "Document";
+
+    internal static TextTargetFacts FromPatterns(string? type, bool gridItem, FocusedPasteEditability patterns)
+        => new(type, patterns.HasValuePattern, patterns.ValueReadOnly, patterns.HasTextPattern, patterns.TextReadOnly)
+        {
+            HasGridItemPattern = gridItem,
+        };
 }
 
 /// <summary>
@@ -69,17 +81,9 @@ public sealed class TextTargetGate
         // An explicit read-only marker always wins: a read-only document (browser reading view,
         // a PDF viewer) cannot receive a paste, so offering it there is wrong even though it
         // reports a text pattern.
-        if (facts.SupportsValue)
-        {
-            return !facts.ValueReadOnly
-                && (facts.ControlType is "Edit" or "Document" or "Text");
-        }
-
-        if (facts.SupportsText)
-        {
-            return !facts.TextReadOnly
-                && facts.ControlType is "Edit" or "Document";
-        }
+        if (facts.IsBlocked) return false;
+        if (facts.HasGridItemPattern || facts.SupportsValue || facts.SupportsText)
+            return facts.Patterns.CheckWritable(facts.ControlType, facts.HasGridItemPattern) == FocusedPasteRejection.None;
 
         // Editors that expose neither pattern (some custom-drawn controls) still identify as an
         // Edit control; that is the most reliable signal available.
@@ -91,7 +95,7 @@ public sealed class TextTargetGate
         // An element that says nothing at all: the I-beam is the only witness, and only for the
         // container types a text surface is drawn into.
         return cursorIsIBeam
-            && facts.ControlType is "Pane" or "Group" or "Custom" or "Document" or "Text";
+            && facts.ControlType is "Pane" or "Group" or "Custom" or "Document";
     }
 
     /// <summary>
@@ -119,7 +123,7 @@ public sealed class TextTargetGate
 
     private static Task<bool> IsEditableAsync(
         int screenX, int screenY, bool cursorIsIBeam, CancellationToken cancellationToken)
-        => BoundedUiAutomation.RunAsync(
+        => BoundedUiAutomation.Gesture.RunAsync(
             () => ReadAt(screenX, screenY, cursorIsIBeam),
             Timeout,
             fallback: false,
@@ -160,13 +164,15 @@ public sealed class TextTargetGate
         }
         catch (Exception ex)
         {
-            AppLog.Write($"Text target gate: FromPoint failed: {ex.GetType().Name}: {ex.Message}");
+            AppLog.Error("Text target gate: FromPoint", ex);
             fromPoint = null;
         }
 
-        if (fromPoint is not null && Judge(fromPoint, cursorIsIBeam))
+        if (fromPoint is not null)
         {
-            return true;
+            var facts = Describe(fromPoint);
+            if (Judge(facts, cursorIsIBeam)) return true;
+            if (!facts.CanTryNativeElement) return false;
         }
 
         // FromPoint is not always the deepest element: WinForms answers with the top-level Window
@@ -184,13 +190,12 @@ public sealed class TextTargetGate
 
         return fromHandle is not null
             && (fromPoint is null || !Equals(fromHandle, fromPoint))
-            && Judge(fromHandle, cursorIsIBeam);
+            && Judge(Describe(fromHandle), cursorIsIBeam);
     }
 
     /// <summary>Classifies one element, logging the facts when it is refused.</summary>
-    private static bool Judge(AutomationElement element, bool cursorIsIBeam)
+    private static bool Judge(TextTargetFacts facts, bool cursorIsIBeam)
     {
-        var facts = Describe(element);
         var verdict = IsTextTarget(facts, cursorIsIBeam);
         if (!verdict)
         {
@@ -219,71 +224,21 @@ public sealed class TextTargetGate
 
     /// <summary>Reads the facts this gate needs out of a live element, tolerating provider errors.</summary>
     public static TextTargetFacts Describe(AutomationElement element)
+        => Describe(new NativeFocusedPasteBackend.Element(element));
+
+    internal static TextTargetFacts Describe(IFocusedPasteElement element)
     {
-        string? controlType = null;
+        var refused = TextTargetFacts.None with { IsEnabled = false };
         try
         {
-            controlType = element.Current.ControlType?.ProgrammaticName?.Replace("ControlType.", string.Empty);
+            if (!element.IsEnabled || element.IsPassword) return refused;
+            var gridItem = element.HasGridItemPattern;
+            if (gridItem && element.ReadGridItem()?.IsValidFor((uint)element.ProcessId) != true) return refused;
+            return TextTargetFacts.FromPatterns(element.ControlType, gridItem, element.Editability);
         }
         catch (Exception)
         {
-            return TextTargetFacts.None;
-        }
-
-        var supportsValue = false;
-        var valueReadOnly = false;
-        try
-        {
-            if (element.TryGetCurrentPattern(ValuePattern.Pattern, out var valuePattern)
-                && valuePattern is ValuePattern value)
-            {
-                supportsValue = true;
-                valueReadOnly = value.Current.IsReadOnly;
-            }
-        }
-        catch (Exception)
-        {
-            // A provider that throws on ValuePattern tells us nothing; fall through to TextPattern.
-            supportsValue = false;
-        }
-
-        var supportsText = false;
-        var textReadOnly = false;
-        try
-        {
-            if (element.TryGetCurrentPattern(TextPattern.Pattern, out var textPattern)
-                && textPattern is TextPattern text)
-            {
-                supportsText = true;
-                textReadOnly = IsReadOnlyText(text);
-            }
-        }
-        catch (Exception)
-        {
-            supportsText = false;
-        }
-
-        return new TextTargetFacts(controlType, supportsValue, valueReadOnly, supportsText, textReadOnly);
-    }
-
-    /// <summary>
-    /// Reads the IsReadOnly text attribute from the document range. TextPattern has no
-    /// element-level read-only flag; the attribute lives on ranges, and <c>DocumentRange</c> is
-    /// the cheapest range that answers for the whole control.
-    /// </summary>
-    private static bool IsReadOnlyText(TextPattern text)
-    {
-        try
-        {
-            var attribute = text.DocumentRange.GetAttributeValue(TextPattern.IsReadOnlyAttribute);
-            return attribute == TextPattern.MixedAttributeValue || attribute is true;
-        }
-        catch (Exception)
-        {
-            // A provider that cannot answer must not be treated as read-only: a plain Edit
-            // control that simply does not implement the attribute would otherwise lose the
-            // gesture entirely.
-            return false;
+            return refused;
         }
     }
 }

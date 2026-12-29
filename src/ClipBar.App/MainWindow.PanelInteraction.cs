@@ -171,12 +171,17 @@ public partial class MainWindow
         RequestPanelHide(PanelHideReason.OutsideClick);
     }
 
+    private void ClosePanelMenuWithoutActivation()
+        => _openMenu?.CloseWithoutOwnerActivation();
+
     private IDisposable AttachMenuLifetime(TrayMenuWindow menu)
     {
         var generation = _panelSession.Generation;
+        var showRequest = _panelShowRequestVersion;
+        bool IsCurrent() => IsCurrentPanelShow(generation, showRequest);
+
         menu.PreventOwnerActivationOnClose |= IsPanelPinned;
-        menu.CanActivateOwnerOnClose = () => IsCurrentPanelSession(generation)
-            && InteractionEnvironment.ForegroundBelongsToSelf();
+        menu.CanActivateOwnerOnClose = () => IsCurrent() && InteractionEnvironment.ForegroundBelongsToSelf();
         if (IsPanelPinned)
         {
             // WPF's implicit owner-activation on close is also a focus steal. A pinned
@@ -190,7 +195,7 @@ public partial class MainWindow
         {
             // Record before Dispose: the last scope may queue cleanup immediately. An old
             // menu must never install a veto in a replacement panel session.
-            if (menu.PreventOwnerActivationOnClose && IsCurrentPanelSession(generation))
+            if (menu.PreventOwnerActivationOnClose && IsCurrent())
             {
                 _preventOwnerActivationGeneration = generation;
             }
@@ -198,14 +203,13 @@ public partial class MainWindow
             if (ReferenceEquals(_openMenu, menu))
             {
                 _openMenu = null;
-                if (IsCurrentPanelSession(generation))
-                {
-                    _menuAnchorItem?.IsMenuAnchor = false;
-                    _menuAnchorItem = null;
-                }
+                var anchor = _menuAnchorItem;
+                _menuAnchorItem = null;
+                anchor?.IsMenuAnchor = false;
             }
 
             scope.Dispose();
+            if (!IsCurrent()) return;
             RestoreOwnerFocusIfAllowed(generation,
                 closedOutside: menu.ClosedOutside && !CursorIsOverPanel(),
                 preventOwnerActivation: menu.PreventOwnerActivationOnClose);
@@ -264,7 +268,7 @@ public partial class MainWindow
     {
         if (!IsVisible)
         {
-            AppLog.Write($"Notify while hidden: {heading}: {message}");
+            AppLog.Write($"Notify while hidden: symbol={symbol}");
             return;
         }
 

@@ -23,8 +23,11 @@ public static class PanelKeyRouting
     /// is not a button. A focused button must receive Enter itself (invoke/toggle) rather than
     /// having the window tunnel consume it.
     /// </summary>
-    public static bool ShouldPasteOnEnter(bool compositionActive, bool focusInsideButton)
-        => !compositionActive && !focusInsideButton;
+    public static bool ShouldPasteOnEnter(bool compositionActive, bool focusInsideButton, bool isRepeat = false)
+        => !isRepeat && !compositionActive && !focusInsideButton;
+
+    internal static bool ShouldPasteOnCompactKey(Key key, bool isRepeat)
+        => key == Key.Space || (key == Key.Enter && !isRepeat);
 
     public static bool IsCompositionCancellation(Key key, Key imeProcessedKey, bool compositionActive)
         => compositionActive

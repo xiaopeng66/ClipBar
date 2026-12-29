@@ -5,9 +5,9 @@ internal sealed class PasteTransactionGate
 {
     private readonly SemaphoreSlim _semaphore = new(1, 1);
 
-    public async Task<T> RunAsync<T>(Func<Task<T>> operation)
+    public async Task<T> RunAsync<T>(Func<Task<T>> operation, CancellationToken cancellationToken = default)
     {
-        await _semaphore.WaitAsync().ConfigureAwait(true);
+        await _semaphore.WaitAsync(cancellationToken).ConfigureAwait(true);
         try
         {
             return await operation().ConfigureAwait(true);

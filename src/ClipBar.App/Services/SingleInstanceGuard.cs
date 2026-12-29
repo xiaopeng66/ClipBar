@@ -50,9 +50,9 @@ public sealed class SingleInstanceGuard : IDisposable
             {
                 compactEvent = new EventWaitHandle(false, EventResetMode.AutoReset, compactEventName);
             }
-            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or WaitHandleCannotBeOpenedException)
             {
-                AppLog.Error("Create compact event", ex);
+                AppLog.WriteFallback("ERROR Create compact event: " + AppLog.DescribeError(ex));
             }
         }
 

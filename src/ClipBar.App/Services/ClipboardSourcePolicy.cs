@@ -55,17 +55,12 @@ public static class ClipboardSourcePolicy
         {
             // The list is free text: users type "KeePassXC.exe", "keepassxc", or paste a full
             // path. Only remove the executable suffix: dots can belong to a bare process name.
-            var name = Path.GetFileName(excluded.Trim());
+            var name = Path.GetFileName(excluded.AsSpan().Trim());
             if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
             {
                 name = name[..^4];
             }
-            if (string.IsNullOrWhiteSpace(name))
-            {
-                continue;
-            }
-
-            if (string.Equals(name, processName, StringComparison.OrdinalIgnoreCase))
+            if (name.Equals(processName, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }

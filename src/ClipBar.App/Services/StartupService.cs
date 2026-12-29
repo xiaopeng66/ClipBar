@@ -1,5 +1,4 @@
-﻿using System.Diagnostics;
-using System.Text;
+﻿using System.Text;
 using Microsoft.Win32;
 
 namespace ClipBar.App.Services;
@@ -9,55 +8,108 @@ public sealed class StartupService
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string ValueName = "ClipBar";
 
-    /// <summary>The Run value written by the pre-rename build; removed when ClipBar rewrites
-    /// the entry (rename round, docs/RENAME-PLAN.md).</summary>
-    private const string LegacyValueName = "Clipboard11";
+    private readonly string? _executable;
+    private readonly Func<object?> _readEntry;
+    private readonly Func<object?, string?, bool> _tryWriteEntry;
 
-    public bool IsEnabled
+    internal bool ProfileAvailable { get; }
+
+    public StartupService(bool profileAvailable = true)
+        : this(Environment.ProcessPath, ReadEntry, TryWriteEntry, profileAvailable) { }
+
+    internal StartupService(string? executable, Func<object?> readEntry, Func<object?, string?, bool> tryWriteEntry,
+        bool profileAvailable = true)
     {
-        get
+        ProfileAvailable = profileAvailable;
+        _executable = executable;
+        _readEntry = readEntry;
+        _tryWriteEntry = tryWriteEntry;
+    }
+
+    private static object? ReadEntry()
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
+        return key is null ? null : ReadEntry(key);
+    }
+
+    private static object? ReadEntry(RegistryKey key)
+        => ReadEntry(key.GetValueNames(), () => key.GetValueKind(ValueName) == RegistryValueKind.String
+            ? key.GetValue(ValueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames)
+            : null);
+
+    internal static object? ReadEntry(string[] names, Func<object?> readCommand)
+    {
+        if (!names.Contains(ValueName, StringComparer.OrdinalIgnoreCase))
+            return names.Contains("Clipboard11", StringComparer.OrdinalIgnoreCase) ? string.Empty : null;
+        return readCommand() ?? string.Empty;
+    }
+
+    private static bool TryWriteEntry(object? expected, string? command)
+    {
+        using var gate = new Mutex(false, @"Local\ClipBar.StartupEntry", out var acquired);
+        if (!acquired) return false;
+        using var key = Registry.CurrentUser.CreateSubKey(RunKeyPath, writable: true);
+        if (!Equals(ReadEntry(key), expected)) return false;
+        if (command is null)
+            key.DeleteValue(ValueName, throwOnMissingValue: false);
+        else
+            key.SetValue(ValueName, command, RegistryValueKind.String);
+        return true;
+    }
+
+    private bool Owns(object? entry, string? arguments)
+    {
+        if (entry is not string command || string.IsNullOrWhiteSpace(_executable)) return false;
+        var expected = BuildCommand(_executable, arguments);
+        command = command.Trim(' ', '\t');
+        if (command.Equals(expected, StringComparison.OrdinalIgnoreCase)) return true;
+        if (_executable.Any(char.IsWhiteSpace)) return false;
+        var unquoted = _executable + expected[(_executable.Length + 2)..];
+        return command.Equals(unquoted, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal bool? Reconcile(bool requested, string? arguments)
+    {
+        if (!ProfileAvailable || string.IsNullOrWhiteSpace(_executable)) return null;
+        try
         {
-            try
-            {
-                using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
-                return key?.GetValue(ValueName) is string value && !string.IsNullOrWhiteSpace(value);
-            }
-            catch
-            {
-                return false;
-            }
+            var entry = _readEntry();
+            if (Owns(entry, arguments)) return true;
+            if (!requested) return false;
+            return entry is null && SetEnabled(true, arguments) ? true : null;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Read startup", ex);
+            return null;
+        }
+    }
+
+    internal bool CanEnable(string? arguments)
+    {
+        if (!ProfileAvailable || string.IsNullOrWhiteSpace(_executable)) return false;
+        try
+        {
+            var entry = _readEntry();
+            return entry is null || Owns(entry, arguments);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Check startup", ex);
+            return false;
         }
     }
 
     public bool SetEnabled(bool enabled, string? arguments = null)
     {
+        if (!ProfileAvailable || string.IsNullOrWhiteSpace(_executable)) return false;
         try
         {
-            using var key = Registry.CurrentUser.CreateSubKey(RunKeyPath, writable: true);
-            if (key is null)
-            {
-                return false;
-            }
-
-            if (enabled)
-            {
-                var executable = Environment.ProcessPath
-                    ?? Process.GetCurrentProcess().MainModule?.FileName;
-                if (string.IsNullOrWhiteSpace(executable))
-                {
-                    return false;
-                }
-
-                key.SetValue(ValueName, BuildCommand(executable, arguments));
-                key.DeleteValue(LegacyValueName, throwOnMissingValue: false);
-            }
-            else
-            {
-                key.DeleteValue(ValueName, throwOnMissingValue: false);
-                key.DeleteValue(LegacyValueName, throwOnMissingValue: false);
-            }
-
-            return true;
+            var entry = _readEntry();
+            if (Owns(entry, arguments) == enabled) return true;
+            if (enabled && entry is not null) return false;
+            if (!_tryWriteEntry(entry, enabled ? BuildCommand(_executable, arguments) : null)) return false;
+            return Owns(_readEntry(), arguments) == enabled;
         }
         catch (Exception ex)
         {

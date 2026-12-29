@@ -30,7 +30,7 @@ internal static class SqliteDatabaseBackup
     // Caller holds an IMMEDIATE write reservation on the source. The separate read connection
     // sees committed WAL content while preventing another initializer/writer from changing the
     // source between backup and migration. Never copy only the main .db file of a WAL database.
-    internal static async Task CreateAsync(string databasePath, int version, CancellationToken cancellationToken)
+    internal static async Task CreateAsync(string databasePath, int fromVersion, int toVersion, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ValidateManagedPath(databasePath);
@@ -39,7 +39,7 @@ internal static class SqliteDatabaseBackup
         ValidateManagedPath(backups);
         Directory.CreateDirectory(backups);
         ValidateManagedPath(backups);
-        var name = $"{Path.GetFileNameWithoutExtension(databasePath)}-pre-v{version}-to-v5-{DateTime.UtcNow:yyyyMMddTHHmmssfff}-{Guid.NewGuid():N}.db";
+        var name = $"{Path.GetFileNameWithoutExtension(databasePath)}-pre-v{fromVersion}-to-v{toVersion}-{DateTime.UtcNow:yyyyMMddTHHmmssfff}-{Guid.NewGuid():N}.db";
         var destinationPath = Path.Combine(backups, name);
         var partialPath = destinationPath + ".partial";
         try
@@ -65,7 +65,7 @@ internal static class SqliteDatabaseBackup
                 if (!string.Equals(integrity as string, "ok", StringComparison.Ordinal))
                     throw new IOException("The pre-upgrade database backup failed integrity validation.");
                 check.CommandText = "PRAGMA user_version;";
-                if (Convert.ToInt32(await check.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) != version)
+                if (Convert.ToInt32(await check.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) != fromVersion)
                     throw new IOException("The pre-upgrade database backup has an unexpected schema version.");
             }
             cancellationToken.ThrowIfCancellationRequested();

@@ -8,10 +8,11 @@ namespace ClipBar.App.Services;
 public sealed class HotkeyService : IDisposable
 {
     private const int HotkeyId = 0x4C11;
-    private readonly HwndSource _source;
-    private bool _registered;
+    private readonly HwndSource? _source;
+    private readonly Func<uint, uint, bool> _register;
+    private readonly Action _unregister;
+    private (uint Modifiers, uint Key)? _registered;
     private bool _disposed;
-    private string? _current;
 
     public HotkeyService()
     {
@@ -24,14 +25,27 @@ public sealed class HotkeyService : IDisposable
         };
         _source = new HwndSource(parameters);
         _source.AddHook(WndProc);
+        _register = (modifiers, key) => NativeMethods.RegisterHotKey(_source.Handle, HotkeyId, modifiers, key);
+        _unregister = () => NativeMethods.UnregisterHotKey(_source.Handle, HotkeyId);
+    }
+
+    internal HotkeyService(Func<uint, uint, bool> register, Action unregister)
+    {
+        _register = register;
+        _unregister = unregister;
     }
 
     public event Action? Pressed;
 
+    private bool RegisterCombo((uint Modifiers, uint Key) combo)
+    {
+        if (!_register(combo.Modifiers | NativeMethods.ModNoRepeat, combo.Key)) return false;
+        _registered = combo;
+        return true;
+    }
+
     public bool Register(string hotkey, out string error)
     {
-        error = string.Empty;
-
         // Validate first: the old code called Unregister() before TryParse, so a typo or an
         // already-occupied combo left the app with no hotkey at all and no way back except a
         // restart. Parse before touching the live registration.
@@ -40,49 +54,38 @@ public sealed class HotkeyService : IDisposable
             return false;
         }
 
-        if (_registered && string.Equals(_current, hotkey, StringComparison.OrdinalIgnoreCase))
+        var combo = (modifiers, virtualKey);
+        if (_registered == combo)
         {
             return true;
         }
 
         // Release the old combo and bind the new one; if the new one is refused, re-bind the
         // previous combo so a rejected change never leaves the app without a working hotkey.
-        var previous = _registered ? _current : null;
+        var previous = _registered;
         Unregister();
 
-        if (!NativeMethods.RegisterHotKey(_source.Handle, HotkeyId, modifiers, virtualKey))
+        if (RegisterCombo(combo))
         {
-            var code = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
-            error = code == 1409
-                ? L.Get("Hotkey.Occupied")
-                : L.Format("Hotkey.RegisterFailed", code);
-
-            // Put the previous combo back so the app stays usable.
-            if (previous is not null
-                && TryParse(previous, out var oldModifiers, out var oldVirtualKey, out _)
-                && NativeMethods.RegisterHotKey(_source.Handle, HotkeyId, oldModifiers, oldVirtualKey))
-            {
-                _registered = true;
-                _current = previous;
-            }
-
-            return false;
+            return true;
         }
 
-        _registered = true;
-        _current = hotkey;
-        return true;
+        var code = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+        error = code == 1409
+            ? L.Get("Hotkey.Occupied")
+            : L.Format("Hotkey.RegisterFailed", code);
+
+        if (previous is { } original) RegisterCombo(original);
+        return false;
     }
 
     public void Unregister()
     {
-        if (_registered)
+        if (_registered is not null)
         {
-            NativeMethods.UnregisterHotKey(_source.Handle, HotkeyId);
-            _registered = false;
+            _unregister();
+            _registered = null;
         }
-
-        _current = null;
     }
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -140,7 +143,12 @@ public sealed class HotkeyService : IDisposable
         }
 
         var keyName = parts[^1];
-        if (!Enum.TryParse<Key>(keyName, ignoreCase: true, out var key))
+        Key key;
+        if (keyName.Length == 1 && char.IsAsciiDigit(keyName[0]))
+        {
+            key = Key.D0 + (keyName[0] - '0');
+        }
+        else if (!char.IsAsciiLetter(keyName[0]) || keyName.Contains(',') || !Enum.TryParse(keyName, ignoreCase: true, out key))
         {
             error = L.Format("Hotkey.UnknownKey", keyName);
             return false;
@@ -165,6 +173,6 @@ public sealed class HotkeyService : IDisposable
 
         _disposed = true;
         Unregister();
-        _source.Dispose();
+        _source?.Dispose();
     }
 }

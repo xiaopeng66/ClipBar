@@ -58,29 +58,32 @@ public static class TextHighlighter
             return [];
         }
 
-        var needle = term?.Trim();
-        if (string.IsNullOrEmpty(needle))
-        {
-            return [(text, false)];
-        }
+        return FindSegments(text, term, comparer) ?? [(text, false)];
+    }
 
-        var result = new List<(string, bool)>();
+    private static List<(string Text, bool Match)>? FindSegments(string text, string? term, CompareInfo comparer)
+    {
+        var needle = term.AsSpan().Trim();
+        if (needle.IsEmpty) return null;
+
+        List<(string, bool)>? result = null;
         var index = 0;
         while (index < text.Length)
         {
-            var hit = comparer.IndexOf(text, needle, index, text.Length - index, CompareOptions.IgnoreCase);
-            if (hit < 0)
+            var offset = comparer.IndexOf(text.AsSpan(index), needle, CompareOptions.IgnoreCase, out var matchLength);
+            if (offset < 0 || matchLength == 0)
             {
-                result.Add((text[index..], false));
+                result?.Add((text[index..], false));
                 break;
             }
 
-            if (hit > index)
+            result ??= [];
+            var hit = index + offset;
+            if (offset > 0)
             {
                 result.Add((text[index..hit], false));
             }
 
-            var matchLength = MatchLength(comparer, text, hit, needle);
             result.Add((text.Substring(hit, matchLength), true));
             index = hit + matchLength;
         }
@@ -88,23 +91,10 @@ public static class TextHighlighter
         return result;
     }
 
-    /// <summary>Shortest span at <paramref name="start"/> that equals <paramref name="needle"/> under the same options.</summary>
-    private static int MatchLength(CompareInfo comparer, string text, int start, string needle)
-    {
-        for (var length = 1; start + length <= text.Length; length++)
-        {
-            if (comparer.Compare(text, start, length, needle, 0, needle.Length, CompareOptions.IgnoreCase) == 0)
-            {
-                return length;
-            }
-        }
-
-        return Math.Min(needle.Length, text.Length - start);
-    }
-
     private static void Apply(TextBlock block, string? source, string? term)
     {
-        if (string.IsNullOrWhiteSpace(term))
+        if (string.IsNullOrEmpty(source) || string.IsNullOrWhiteSpace(term)
+            || FindSegments(source, term, CultureInfo.CurrentCulture.CompareInfo) is not { } segments)
         {
             // Most recycled rows have no active search term. Keep their title on TextBlock's
             // plain-text path instead of allocating a Run and InlineCollection per rebind.
@@ -112,13 +102,7 @@ public static class TextHighlighter
             return;
         }
 
-        var segments = Split(source, term);
         block.Inlines.Clear();
-        if (segments.Count == 0)
-        {
-            return;
-        }
-
         var brush = HighlightBrush();
         foreach (var (text, match) in segments)
         {

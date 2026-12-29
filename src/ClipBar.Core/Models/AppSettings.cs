@@ -113,37 +113,12 @@ public sealed class AppSettings
         "Keeper.exe",
     ];
 
-    public AppSettings Clone() => new()
+    public AppSettings Clone()
     {
-        Version = Version,
-        Hotkey = Hotkey,
-        MaxItems = MaxItems,
-        UnlimitedHistory = UnlimitedHistory,
-        Theme = Theme,
-        Language = Language,
-        ImagePreview = ImagePreview,
-        PasteOnClick = PasteOnClick,
-        OpenPanelPinnedByDefault = OpenPanelPinnedByDefault,
-        HasPanelPosition = HasPanelPosition,
-        PanelPositionMode = PanelPositionMode,
-        PanelPositionInPixels = PanelPositionInPixels,
-        PanelLeft = PanelLeft,
-        PanelTop = PanelTop,
-        PanelWidth = PanelWidth,
-        PanelHeight = PanelHeight,
-        ShowBingSearch = ShowBingSearch,
-        NativeFloatingEnabled = NativeFloatingEnabled,
-        HoldDurationMs = HoldDurationMs,
-        DragThresholdPx = DragThresholdPx,
-        FloatingAutoHideMs = FloatingAutoHideMs,
-        InvokeOnDrag = InvokeOnDrag,
-        StartWithWindows = StartWithWindows,
-        AutoCheckUpdates = AutoCheckUpdates,
-        CaptureImages = CaptureImages,
-        CaptureFiles = CaptureFiles,
-        CaptureHtml = CaptureHtml,
-        ExcludedApps = [.. (ExcludedApps ?? [])],
-    };
+        var copy = (AppSettings)MemberwiseClone();
+        copy.ExcludedApps = copy.ExcludedApps is { } apps ? [.. apps] : [];
+        return copy;
+    }
 
     /// <summary>
     /// Canonicalises user-editable values, trims the hotkey and excluded-app names, drops blank

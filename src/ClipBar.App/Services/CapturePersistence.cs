@@ -41,7 +41,8 @@ internal static class CapturePersistence
                 var fallbackLimit = (int)Math.Min(int.MaxValue, Math.Max(0L, effectiveLimit));
                 var removed = committed is null
                     ? await repository.TrimAsync(fallbackLimit).ConfigureAwait(true) : committed.RemovedImagePaths;
-                await ImageReleaseCoordinator.For(repository).ReleaseUnreferencedUnderGateAsync(removed).ConfigureAwait(true);
+                if (removed.Count != 0)
+                    await ImageReleaseCoordinator.For(repository).ReleaseUnreferencedUnderGateAsync(removed).ConfigureAwait(true);
             }
             catch (Exception exception)
             {

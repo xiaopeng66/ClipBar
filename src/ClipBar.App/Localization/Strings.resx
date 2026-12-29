@@ -117,6 +117,12 @@
   <data name="Settings.StartWithWindows" xml:space="preserve">
     <value>开机自动启动</value>
   </data>
+  <data name="Startup.ProfileUnavailable" xml:space="preserve">
+    <value>请求的数据目录不可用。暂用默认目录期间，保留原有开机启动偏好，不检查或修改启动项。</value>
+  </data>
+  <data name="Startup.EntryUnavailable" xml:space="preserve">
+    <value>无法确认本配置的开机启动项。请检查 Windows 权限，或确认是否已有其他副本或配置使用该启动项。</value>
+  </data>
   <data name="Settings.AutoCheckUpdates" xml:space="preserve">
     <value>启动时自动检查更新</value>
   </data>
@@ -245,6 +251,15 @@
   </data>
   <data name="Settings.RetentionDraftConflict" xml:space="preserve">
     <value>存在尚未确认结果的保留操作。请先使用原有设置草稿重试。</value>
+  </data>
+  <data name="Settings.SaveInProgress" xml:space="preserve">
+    <value>正在保存设置，请在保存完成后再关闭窗口。</value>
+  </data>
+  <data name="Settings.RetentionResumeDraft" xml:space="preserve">
+    <value>上次保存尚未完成，已恢复当时的设置草稿。请核对后再次应用，继续处理原操作。</value>
+  </data>
+  <data name="Settings.RetentionApplyFailed" xml:space="preserve">
+    <value>保留策略已提交。请保持历史容量设置不变，更正其他设置后再次应用，不会重复清理历史。详情：{0}</value>
   </data>
   <data name="Settings.RetentionPartialFailure" xml:space="preserve">
     <value>保留策略已经提交，但其他设置步骤未完成。保持这份草稿不变并再次应用可继续恢复。当前信息为 {0}</value>
@@ -380,6 +395,9 @@
   </data>
   <data name="Compact.CopyHint" xml:space="preserve">
     <value>复制点内容再来</value>
+  </data>
+  <data name="Compact.SearchInsertionUnavailable" xml:space="preserve">
+    <value>无法将这条记录插入搜索框。请确认搜索框仍打开，再选择含非空首行的文本或文件路径记录。</value>
   </data>
   <data name="Compact.KeyboardHint" xml:space="preserve">
     <value>{0} 条 · ↑/↓ 选择 · Enter 粘贴 · Esc 关闭</value>
@@ -703,13 +721,16 @@
     <value>{0}，曾截断</value>
   </data>
   <data name="History.Truncation.Text" xml:space="preserve">
-    <value>此记录捕获时曾因文本超过保存长度上限而截断。粘贴仅使用已保存的文本，不含当时截去的部分。</value>
+    <value>此记录的纯文本在捕获时曾因超出保存上限而截断。粘贴为纯文本时只使用已保存的部分；如有完整的 HTML，仍可粘贴富文本。</value>
   </data>
   <data name="History.Truncation.Html" xml:space="preserve">
-    <value>此记录捕获时曾因 HTML 富文本超过保存长度上限而截断。格式化粘贴仅使用已保存的富文本；此标记不表示纯文本也被截断。</value>
+    <value>此记录的 HTML 富文本在捕获时曾因超出保存上限而截断。复制和粘贴时只使用已保存的纯文本；此标记不表示纯文本也被截断。</value>
   </data>
   <data name="History.Truncation.Both" xml:space="preserve">
-    <value>此记录捕获时曾因文本和 HTML 富文本超过保存长度上限而截断。粘贴仅使用已保存的内容，不含当时截去的部分。</value>
+    <value>此记录的纯文本和 HTML 富文本在捕获时曾因超出保存上限而截断。复制和粘贴时只使用已保存的纯文本，不含截去的部分。</value>
+  </data>
+  <data name="History.Truncation.Files" xml:space="preserve">
+    <value>此记录捕获时曾只保存部分文件列表。粘贴只包含已保存的文件路径，不含当时省略的文件。</value>
   </data>
   <data name="Panel.CopyFailedTitle" xml:space="preserve">
     <value>复制失败</value>
@@ -722,6 +743,9 @@
   </data>
   <data name="Panel.PasteCancelledMessage" xml:space="preserve">
     <value>剪贴板、目标窗口或面板会话在粘贴前发生变化，已取消自动粘贴。</value>
+  </data>
+  <data name="Panel.PasteCancelledKeys" xml:space="preserve">
+    <value>发送粘贴快捷键前检测到新的按键或鼠标操作，已取消自动粘贴。</value>
   </data>
   <data name="Panel.CopiedTitle" xml:space="preserve">
     <value>已复制</value>

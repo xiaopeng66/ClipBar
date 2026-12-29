@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Windows.Data;
 using ClipBar.App.Controls;
@@ -17,6 +18,7 @@ public sealed class FlatHistoryDisplay : INotifyPropertyChanged, IDisposable
 {
     private readonly FlatHistoryListBox _host;
     private readonly ObservableCollection<RowSlot> _slots = new();
+    private readonly ConditionalWeakTable<ListCollectionView, Projection> _groupedProjections = new();
     private MainWindow? _owner;
     private MainViewModel? _model;
     private Projection _projection = Projection.Empty;
@@ -47,9 +49,9 @@ public sealed class FlatHistoryDisplay : INotifyPropertyChanged, IDisposable
     public IReadOnlyList<HistoryDisplayNode> Nodes => _projection.Nodes;
     public int SemanticNodeCount => _projection.Nodes.Count;
     public ICollectionView? PublishedSourceView => _projection.Source;
-    public long PublicationVersion => _projection.Version;
+    public long PublicationVersion { get; private set; }
     public bool IsPublishing => _publishing || _viewportDepth != 0 || _finishing
-        || _boundViewportVersion != _projection.Version;
+        || _boundViewportVersion != PublicationVersion;
     public bool IsDisposed => _disposed;
     /// <summary>Diagnostic count of complete logical projection builds.</summary>
     public long ProjectionBuildCount { get; private set; }
@@ -63,18 +65,21 @@ public sealed class FlatHistoryDisplay : INotifyPropertyChanged, IDisposable
         => ProjectionObserved?.Invoke(new(version, stage, System.Diagnostics.Stopwatch.GetTimestamp()));
     public event PropertyChangedEventHandler? PropertyChanged;
 
-    internal bool IsCurrentProjection => !_disposed && _projection.Version == _generation
+    internal bool IsCurrentProjection => !_disposed && PublicationVersion == _generation
         && FingerprintMatches(_projection.Source, _projection.OwnerRows);
 
-    public bool ContainsRow(ClipItemViewModel? row)
-        => row is not null && IsCurrentProjection && _projection.NodeByRow.ContainsKey(row)
-           && (_model is null || ReferenceEquals(_model.FindCurrentItem(row.Id), row));
+    private RowPosition? FindPosition(ClipItemViewModel? row)
+        => row is not null && IsCurrentProjection && _projection.Positions.TryGetValue(row.Id, out var position)
+           && ReferenceEquals(_projection.Rows[position.RowIndex], row)
+           && (_model is null || ReferenceEquals(_model.FindCurrentItem(row.Id), row)) ? position : null;
+
+    public bool ContainsRow(ClipItemViewModel? row) => FindPosition(row).HasValue;
 
     public int NodeIndexOfRow(ClipItemViewModel row)
-        => ContainsRow(row) ? _projection.NodeByRow[row] : -1;
+        => FindPosition(row)?.NodeIndex ?? -1;
 
     public int RowIndexOf(ClipItemViewModel row)
-        => ContainsRow(row) ? _projection.PositionByRow[row] : -1;
+        => FindPosition(row)?.RowIndex ?? -1;
 
     internal bool ContainsHeader(HistoryDisplayGroup group)
         => IsCurrentProjection && group.HeaderNodeIndex >= 0
@@ -143,7 +148,7 @@ public sealed class FlatHistoryDisplay : INotifyPropertyChanged, IDisposable
         _publishing = true;
         try
         {
-            Notify(nameof(IsPublishing));
+            Notify(PublishingChanged);
             while (_pending && !_disposed)
             {
                 _pending = false;
@@ -154,8 +159,7 @@ public sealed class FlatHistoryDisplay : INotifyPropertyChanged, IDisposable
                 // A committed Items notification therefore requires rebuilding unless a separately
                 // validated immutable projection token proves every membership/grouping input.
                 ObserveProjection(version, "Started");
-                ProjectionBuildCount++;
-                var next = BuildProjection(source, ownerRows, version);
+                var next = Project(source, ownerRows);
                 ObserveProjection(version, "Built");
                 if (!IsCurrent(version, source, ownerRows)) continue;
 
@@ -165,6 +169,7 @@ public sealed class FlatHistoryDisplay : INotifyPropertyChanged, IDisposable
                 // In particular, a short text row's former slot need not load a tall image
                 // which cannot fit in the new viewport. A pending viewport is not actionable.
                 _projection = next;
+                PublicationVersion = version;
                 _host.OnDisplayProjectionChanged(sourceChanged);
                 ObserveProjection(version, "Published");
                 if (!IsCurrent(version, source, ownerRows)) continue;
@@ -180,54 +185,96 @@ public sealed class FlatHistoryDisplay : INotifyPropertyChanged, IDisposable
         {
             _publishing = false;
             FinishRebind();
-            if (!_disposed) Notify(nameof(IsPublishing));
+            if (!_disposed) Notify(PublishingChanged);
         }
         // A synchronous observer may have requested a newer publication during the final
         // selection/automation callback. No await, dispatcher yield, or partial commit here.
         if (_pending && !_disposed) DrainPublication();
     }
 
-    private static readonly string[] ProjectionProperties =
+    private static readonly PropertyChangedEventArgs PublishingChanged = new(nameof(IsPublishing));
+    private static readonly PropertyChangedEventArgs[] ProjectionProperties =
     [
-        nameof(FullRows), nameof(Groups), nameof(Nodes), nameof(SemanticNodeCount),
-        nameof(PublishedSourceView), nameof(PublicationVersion),
+        new(nameof(FullRows)), new(nameof(Groups)), new(nameof(Nodes)), new(nameof(SemanticNodeCount)),
+        new(nameof(PublishedSourceView)), new(nameof(PublicationVersion)),
     ];
 
-    private static Projection BuildProjection(ICollectionView? source, object? ownerRows, long version)
+    private Projection Project(ICollectionView? source, object? ownerRows)
     {
-        if (source is null) return Projection.CreateEmpty(ownerRows, version);
+        var grouped = source is ListCollectionView view && view.GetType() == typeof(ListCollectionView)
+            && view.Groups is { Count: > 0 } ? view : null;
+        if (grouped is not null && !ReferenceEquals(grouped, _projection.Source)
+            && _groupedProjections.TryGetValue(grouped, out var cached)
+            && ReferenceEquals(cached.OwnerRows, ownerRows) && cached.Matches(grouped))
+        {
+            ProjectionReuseCount++;
+            return cached;
+        }
+
+        ProjectionBuildCount++;
+        var next = BuildProjection(source, ownerRows);
+        if (grouped is not null && !_disposed) _groupedProjections.AddOrUpdate(grouped, next);
+        else if (source is ListCollectionView cleared) _groupedProjections.Remove(cleared);
+        return next;
+    }
+
+    private static Projection BuildProjection(ICollectionView? source, object? ownerRows)
+    {
+        if (source is null) return Projection.CreateEmpty(ownerRows);
         // This is plain data/reference projection, not a control/thumbnail walk. FullRows is
         // stored here once; getters never enumerate the VM or manufacture its logical count.
-        var rows = source.Cast<object>().Select(item => item as ClipItemViewModel
-            ?? throw new InvalidOperationException("The logical history contains a non-clip row.")).ToArray();
-        var rowPositions = new Dictionary<ClipItemViewModel, int>(ReferenceEqualityComparer.Instance);
-        var ids = new HashSet<string>(StringComparer.Ordinal);
-        for (var index = 0; index < rows.Length; index++)
+        var logicalGroups = source.Groups;
+        var groupCount = logicalGroups?.Count ?? 0;
+        var useGroupOrder = groupCount != 0 && source.GetType() == typeof(ListCollectionView);
+        var rows = useGroupOrder ? new ClipItemViewModel[((ListCollectionView)source).Count]
+            : source.Cast<object>().Select(item => item as ClipItemViewModel
+                ?? throw new InvalidOperationException("The logical history contains a non-clip row.")).ToArray();
+        var positions = new Dictionary<string, RowPosition>(rows.Length, StringComparer.Ordinal);
+        void IndexRow(ClipItemViewModel row, int rowIndex, int nodeIndex)
         {
-            if (!ids.Add(rows[index].Id) || !rowPositions.TryAdd(rows[index], index))
+            if (!positions.TryAdd(row.Id, new(rowIndex, nodeIndex)))
                 throw new InvalidOperationException("A complete logical projection must have unique clip identities.");
         }
 
-        var groups = new List<HistoryDisplayGroup>();
-        var nodes = new List<HistoryDisplayNode>(rows.Length + (source.Groups?.Count ?? 0));
-        var nodeByRow = new Dictionary<ClipItemViewModel, int>(ReferenceEqualityComparer.Instance);
-        if (source.Groups is { Count: > 0 } logicalGroups)
+        if (!useGroupOrder)
+            for (var index = 0; index < rows.Length; index++)
+                IndexRow(rows[index], index, groupCount == 0 ? index : -1);
+
+        var groups = new List<HistoryDisplayGroup>(groupCount);
+        var nodes = new List<HistoryDisplayNode>(rows.Length + groupCount);
+        if (logicalGroups is { Count: > 0 })
         {
             foreach (var entry in logicalGroups)
             {
                 if (entry is not CollectionViewGroup { IsBottomLevel: true } group)
                     throw new InvalidOperationException("The candidate supports production's one-level grouping only.");
-                var groupRows = group.Items.Cast<object>().Select(item => item as ClipItemViewModel
-                    ?? throw new InvalidOperationException("A history group contains a non-clip item.")).ToArray();
-                if (group.ItemCount != groupRows.Length)
+                var members = group.Items;
+                if (group.ItemCount != members.Count)
                     throw new InvalidOperationException("A history group has incomplete leaf membership.");
+                var groupRows = new ClipItemViewModel[members.Count];
                 var header = new HistoryDisplayGroup(group.Name ?? string.Empty, groupRows, nodes.Count);
                 groups.Add(header);
                 nodes.Add(new HistoryDisplayNode(nodes.Count, header));
-                foreach (var row in groupRows)
+                for (var index = 0; index < groupRows.Length; index++)
                 {
-                    if (!rowPositions.ContainsKey(row) || !nodeByRow.TryAdd(row, nodes.Count))
-                        throw new InvalidOperationException("Grouped membership differs from the full logical history.");
+                    if (members[index] is not ClipItemViewModel row)
+                        throw new InvalidOperationException("A history group contains a non-clip item.");
+                    if (useGroupOrder)
+                    {
+                        var rowIndex = nodes.Count - groups.Count;
+                        if (rowIndex >= rows.Length)
+                            throw new InvalidOperationException("The group projection exceeds the logical row count.");
+                        rows[rowIndex] = row;
+                        IndexRow(row, rowIndex, nodes.Count);
+                    }
+                    else
+                    {
+                        if (!positions.TryGetValue(row.Id, out var position) || position.NodeIndex >= 0
+                            || !ReferenceEquals(rows[position.RowIndex], row))
+                            throw new InvalidOperationException("Grouped membership differs from the full logical history.");
+                        positions[row.Id] = new(position.RowIndex, nodes.Count);
+                    }
+                    groupRows[index] = row;
                     nodes.Add(new HistoryDisplayNode(nodes.Count, row));
                 }
             }
@@ -237,15 +284,12 @@ public sealed class FlatHistoryDisplay : INotifyPropertyChanged, IDisposable
             if (rows.Length != 0 && source.GroupDescriptions is { Count: > 0 })
                 throw new InvalidOperationException("The logical grouped view has rows but no completed groups.");
             foreach (var row in rows)
-            {
-                nodeByRow.Add(row, nodes.Count);
                 nodes.Add(new HistoryDisplayNode(nodes.Count, row));
-            }
         }
-        if (nodeByRow.Count != rows.Length)
+        if (nodes.Count - groups.Count != rows.Length)
             throw new InvalidOperationException("The group projection dropped logical rows.");
-        return new Projection(source, ownerRows, version, Array.AsReadOnly(rows),
-            groups.AsReadOnly(), nodes.AsReadOnly(), nodeByRow, rowPositions);
+        return new Projection(source, ownerRows, Array.AsReadOnly(rows),
+            groups.AsReadOnly(), nodes.AsReadOnly(), positions);
     }
 
     internal ViewportUpdate BeginViewportUpdate()
@@ -292,12 +336,25 @@ public sealed class FlatHistoryDisplay : INotifyPropertyChanged, IDisposable
         return update.IsCurrent;
     }
 
+    internal bool ClearPadding(int active, ViewportUpdate update)
+    {
+        if (!update.IsCurrent) return false;
+        for (var index = active; index < _slots.Count; index++)
+            if (!_slots[index].IsPadding && !BindSlot(index, -1, update)) return false;
+        return true;
+    }
+
     internal bool RecordViewport(int first, int activeCount, ViewportUpdate update)
     {
         if (!update.IsCurrent) return false;
+        if (_boundViewportVersion != PublicationVersion && !_guardHeld)
+        {
+            HoldRebindGuard();
+            if (!update.IsCurrent) return false;
+        }
         _viewportFirst = first;
         _viewportActiveCount = activeCount;
-        _boundViewportVersion = _projection.Version;
+        _boundViewportVersion = PublicationVersion;
         return true;
     }
 
@@ -319,7 +376,7 @@ public sealed class FlatHistoryDisplay : INotifyPropertyChanged, IDisposable
                 _guardHeld = false;
                 _host.EndDisplayRebind();
             }
-            if (!_disposed && _boundViewportVersion == _projection.Version)
+            if (!_disposed && _boundViewportVersion == PublicationVersion)
                 _host.OnDisplayBindingCompleted();
         }
         finally { _finishing = false; }
@@ -339,7 +396,7 @@ public sealed class FlatHistoryDisplay : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private void Notify(string name) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+    private void Notify(PropertyChangedEventArgs change) => PropertyChanged?.Invoke(this, change);
 
     private void OnOwnerClosing(object? sender, CancelEventArgs e)
     {
@@ -378,6 +435,8 @@ public sealed class FlatHistoryDisplay : INotifyPropertyChanged, IDisposable
             catch (Exception exception) { failure ??= ExceptionDispatchInfo.Capture(exception); }
         }
         _projection = Projection.Empty;
+        PublicationVersion = 0;
+        _groupedProjections.Clear();
         _viewportFirst = _viewportActiveCount = 0;
         if (ownerClosed)
         {
@@ -406,16 +465,38 @@ public sealed class FlatHistoryDisplay : INotifyPropertyChanged, IDisposable
         failure?.Throw();
     }
 
-    private sealed record Projection(ICollectionView? Source, object? OwnerRows, long Version,
+    private readonly record struct RowPosition(int RowIndex, int NodeIndex);
+
+    private sealed record Projection(ICollectionView? Source, object? OwnerRows,
         IReadOnlyList<ClipItemViewModel> Rows, IReadOnlyList<HistoryDisplayGroup> Groups,
-        IReadOnlyList<HistoryDisplayNode> Nodes, Dictionary<ClipItemViewModel, int> NodeByRow,
-        Dictionary<ClipItemViewModel, int> PositionByRow)
+        IReadOnlyList<HistoryDisplayNode> Nodes, Dictionary<string, RowPosition> Positions)
     {
-        internal static readonly Projection Empty = CreateEmpty(null, 0);
-        internal static Projection CreateEmpty(object? rows, long version)
-            => new(null, rows, version, Array.AsReadOnly(Array.Empty<ClipItemViewModel>()),
+        internal static readonly Projection Empty = CreateEmpty(null);
+        internal static Projection CreateEmpty(object? rows)
+            => new(null, rows, Array.AsReadOnly(Array.Empty<ClipItemViewModel>()),
                 Array.AsReadOnly(Array.Empty<HistoryDisplayGroup>()), Array.AsReadOnly(Array.Empty<HistoryDisplayNode>()),
-                new(ReferenceEqualityComparer.Instance), new(ReferenceEqualityComparer.Instance));
+                new(StringComparer.Ordinal));
+
+        internal bool Matches(ListCollectionView view)
+        {
+            if (view.Count != Rows.Count || view.Groups is not { } groups || groups.Count != Groups.Count) return false;
+            for (var index = 0; index < groups.Count; index++)
+            {
+                var header = Groups[index];
+                if (groups[index] is not CollectionViewGroup { IsBottomLevel: true } group
+                    || !ReferenceEquals(group.Name ?? string.Empty, header.Name)
+                    || group.ItemCount != header.Count || group.Items.Count != header.Count) return false;
+                var members = group.Items;
+                var first = header.HeaderNodeIndex + 1;
+                for (var offset = 0; offset < members.Count; offset++)
+                {
+                    var node = Nodes[first + offset];
+                    if (members[offset] is not ClipItemViewModel row || !ReferenceEquals(row, node.Content)
+                        || !string.Equals(row.Id, node.RowId, StringComparison.Ordinal)) return false;
+                }
+            }
+            return true;
+        }
     }
 
     internal sealed class ViewportUpdate : IDisposable
@@ -429,7 +510,7 @@ public sealed class FlatHistoryDisplay : INotifyPropertyChanged, IDisposable
         {
             _display = display;
             _projection = display._projection;
-            _version = display._generation;
+            _version = display.PublicationVersion;
         }
 
         internal bool IsCurrent => !_ended && ReferenceEquals(_display._projection, _projection)

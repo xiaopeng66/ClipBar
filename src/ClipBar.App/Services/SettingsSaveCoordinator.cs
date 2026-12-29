@@ -8,6 +8,16 @@ internal sealed record SettingsSaveResult(bool Success, string Message, Exceptio
 /// <summary>Coordinates registration, live application, side effects, and settings persistence.</summary>
 internal sealed class SettingsSaveCoordinator
 {
+    internal static void CopyPanelGeometry(AppSettings source, AppSettings target)
+    {
+        target.HasPanelPosition = source.HasPanelPosition;
+        target.PanelPositionInPixels = source.PanelPositionInPixels;
+        target.PanelLeft = source.PanelLeft;
+        target.PanelTop = source.PanelTop;
+        target.PanelWidth = source.PanelWidth;
+        target.PanelHeight = source.PanelHeight;
+    }
+
     public SettingsSaveResult Save(
         AppSettings candidate,
         bool currentStartupEnabled,
@@ -81,12 +91,25 @@ internal sealed class SettingsPersistenceState
     internal SettingsPersistenceState(string loadedLanguage, AppSettings? lastSavedSettings = null)
     {
         LastSavedLanguage = AppSettings.CanonicalLanguage(loadedLanguage);
-        LastSavedSettings = (lastSavedSettings ?? new AppSettings { Language = loadedLanguage }).Clone();
+        MergeBaseline = (lastSavedSettings ?? new AppSettings { Language = loadedLanguage }).Clone();
     }
 
     internal string LastSavedLanguage { get; private set; }
 
-    internal AppSettings LastSavedSettings { get; private set; }
+    internal AppSettings MergeBaseline { get; private set; }
+
+    internal bool ReconcileStartup(AppSettings settings, bool? actual)
+    {
+        if (actual is null)
+        {
+            settings.StartWithWindows = false;
+            MergeBaseline.StartWithWindows = false;
+            return false;
+        }
+        if (settings.StartWithWindows == actual.Value) return false;
+        settings.StartWithWindows = actual.Value;
+        return true;
+    }
 
     internal void Persist(AppSettings settings, Action<AppSettings> save, Action? onPersisted = null)
     {
@@ -94,7 +117,7 @@ internal sealed class SettingsPersistenceState
         var language = AppSettings.CanonicalLanguage(persisted.Language);
         save(persisted);
         LastSavedLanguage = language;
-        LastSavedSettings = persisted;
+        MergeBaseline = persisted;
         onPersisted?.Invoke();
     }
 }

@@ -82,6 +82,12 @@ public sealed class UpdateService
             using var response = await _client
                 .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, checkToken)
                 .ConfigureAwait(false);
+            if (response.RequestMessage?.RequestUri is { } responseUri
+                && (!responseUri.IsAbsoluteUri || !string.Equals(responseUri.AbsoluteUri, ReleaseFeedUrl, StringComparison.Ordinal)))
+            {
+                return Failed(current, L.Get("Update.ServerUnavailable"));
+            }
+
             if (!response.IsSuccessStatusCode)
             {
                 return Failed(current, response.StatusCode == HttpStatusCode.Forbidden
@@ -125,7 +131,9 @@ public sealed class UpdateService
             }
 
             var latest = Normalize(feed.Version);
-            if (!TryParse(latest, out var latestVersion))
+            var expectedTag = "v" + latest;
+            if (!TryParse(latest, out var latestVersion)
+                || (feed.Tag is not null && !string.Equals(feed.Tag, expectedTag, StringComparison.Ordinal)))
             {
                 return Failed(current, L.Get("Update.LatestVersionInvalid"));
             }
@@ -135,17 +143,11 @@ public sealed class UpdateService
                 return new UpdateCheckResult(UpdateCheckStatus.UpToDate, current, latest);
             }
 
-            var releaseUrl = SafeUrl.Normalize(
-                string.IsNullOrWhiteSpace(feed.Tag)
-                    ? ReleasePageBase + "latest"
-                    : ReleasePageBase + "tag/" + feed.Tag);
-            var download = FindSafeAsset(feed, "installer")
-                ?? FindSafeAsset(feed, "standard")
+            var releaseUrl = ReleasePageBase + "tag/" + expectedTag;
+            var downloadBase = ReleasePageBase + "download/" + expectedTag + "/";
+            var download = FindSafeAsset(feed, "installer", downloadBase + $"ClipBar-Setup-{latest}.exe")
+                ?? FindSafeAsset(feed, "standard", downloadBase + "ClipBar-win-x64.exe")
                 ?? releaseUrl;
-            if (download is null)
-            {
-                return Failed(current, L.Get("Update.NoSafeDownload"));
-            }
 
             return new UpdateCheckResult(
                 UpdateCheckStatus.UpdateAvailable,
@@ -172,23 +174,10 @@ public sealed class UpdateService
         }
     }
 
-    private static string? FindSafeAsset(ReleaseFeed feed, string key)
-    {
-        if (feed.Assets is null)
-        {
-            return null;
-        }
-
-        foreach (var pair in feed.Assets)
-        {
-            if (string.Equals(pair.Key, key, StringComparison.OrdinalIgnoreCase))
-            {
-                return SafeUrl.Normalize(pair.Value?.Url);
-            }
-        }
-
-        return null;
-    }
+    private static string? FindSafeAsset(ReleaseFeed feed, string key, string expectedUrl)
+        => feed.Assets?.Any(pair => string.Equals(pair.Key, key, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(pair.Value?.Url, expectedUrl, StringComparison.Ordinal)) == true
+            ? expectedUrl : null;
 
     private static UpdateCheckResult Failed(string current, string error)
         => new(UpdateCheckStatus.Failed, current, Error: error);
@@ -197,18 +186,20 @@ public sealed class UpdateService
         => typeof(UpdateService).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
 
     private static string Normalize(string value)
-        => (value ?? string.Empty).Trim().TrimStart('v', 'V');
+    {
+        var normalized = (value ?? string.Empty).Trim();
+        return normalized.StartsWith("v", StringComparison.OrdinalIgnoreCase)
+            ? normalized[1..]
+            : normalized;
+    }
 
-    /// <summary>Accepts 1.2 / 1.2.3 and ignores a pre-release suffix such as 1.2.0-beta.</summary>
+    /// <summary>Accepts only a stable three-component version.</summary>
     private static bool TryParse(string value, out Version version)
     {
-        var numeric = value.Split('-', 2)[0];
-        if (Version.TryParse(numeric, out var parsed))
+        if (Version.TryParse(value, out var parsed) && parsed.Build >= 0 && parsed.Revision < 0
+            && string.Equals(parsed.ToString(), value, StringComparison.Ordinal))
         {
-            version = new Version(
-                parsed.Major,
-                parsed.Minor,
-                parsed.Build < 0 ? 0 : parsed.Build);
+            version = parsed;
             return true;
         }
 
@@ -216,7 +207,7 @@ public sealed class UpdateService
         return false;
     }
 
-    private static HttpClient CreateClient() => new()
+    private static HttpClient CreateClient() => new(new HttpClientHandler { AllowAutoRedirect = false })
     {
         Timeout = MaximumCheckDuration,
     };

@@ -52,6 +52,8 @@ public sealed class JsonSettingsStore : ISettingsStore
     private readonly string _path;
     private readonly Action? _beforeQuarantine;
     private readonly Action? _onPathLockContention;
+    private bool _saveMustCreate;
+    private bool _canMigrateStartWithWindows;
 
     public JsonSettingsStore(string path) : this(path, null) { }
 
@@ -76,7 +78,6 @@ public sealed class JsonSettingsStore : ISettingsStore
 
     public SettingsLoadSnapshot LoadWithMetadata()
     {
-        LastLoadWarning = null;
         FileStream pathLock;
         try
         {
@@ -89,11 +90,16 @@ public sealed class JsonSettingsStore : ISettingsStore
         }
 
         using var pathLockScope = pathLock;
+        var snapshot = ReadSnapshotUnderLock();
+        LastLoadWarning = snapshot.Warning;
+        _saveMustCreate = snapshot.FileState is SettingsFileState.Missing or SettingsFileState.Corrupt;
+        return snapshot;
+    }
+
+    private SettingsLoadSnapshot ReadSnapshotUnderLock()
+    {
         for (var attempt = 0; attempt < 8; attempt++)
         {
-            if (!File.Exists(_path))
-                return new(new AppSettings(), SettingsFileState.Missing, null, 0, LastLoadWarning);
-
             byte[] failedVersion;
             try
             {
@@ -101,16 +107,12 @@ public sealed class JsonSettingsStore : ISettingsStore
             }
             catch (FileNotFoundException)
             {
-                continue;
-            }
-            catch (DirectoryNotFoundException)
-            {
-                continue;
+                return new(new AppSettings(), SettingsFileState.Missing, null, 0, null);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                LastLoadWarning = new SettingsLoadWarning(SettingsLoadWarningKind.Unreadable, Details: ex.Message);
-                return new(new AppSettings(), SettingsFileState.Unreadable, null, 0, LastLoadWarning);
+                return new(new AppSettings(), SettingsFileState.Unreadable, null, 0,
+                    new SettingsLoadWarning(SettingsLoadWarningKind.Unreadable, Details: ex.Message));
             }
 
             JsonElement? rawMaxItems = null;
@@ -126,6 +128,7 @@ public sealed class JsonSettingsStore : ISettingsStore
                 using var document = JsonDocument.Parse(text.ReadToEnd());
                 if (document.RootElement.ValueKind != JsonValueKind.Object)
                     throw new JsonException("The settings file must contain an object.");
+                var hasStartWithWindows = false;
                 // Provenance comes from the same bytes as Settings, before typed deserialization.
                 // Keep duplicates visible and detach the token from this document's lifetime.
                 // Neither the last token nor fallback settings establish a confirmed quota.
@@ -146,10 +149,15 @@ public sealed class JsonSettingsStore : ISettingsStore
                         rawUnlimitedHistory = property.Value.Clone();
                         unlimitedHistoryFieldCount++;
                     }
+                    else if (property.Name.Equals(nameof(AppSettings.StartWithWindows), StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasStartWithWindows = true;
+                    }
                 }
 
-                var settings = ReadSettings(document.RootElement);
-                return new(settings, SettingsFileState.Loaded, rawMaxItems, maxItemsFieldCount, LastLoadWarning)
+                var settings = ReadSettings(document.RootElement, out var warning);
+                _canMigrateStartWithWindows = !hasStartWithWindows;
+                return new(settings, SettingsFileState.Loaded, rawMaxItems, maxItemsFieldCount, warning)
                 {
                     RawVersion = rawVersion,
                     VersionFieldCount = versionFieldCount,
@@ -162,17 +170,14 @@ public sealed class JsonSettingsStore : ISettingsStore
                 _beforeQuarantine?.Invoke();
                 var result = Quarantine(failedVersion, out var backup);
                 if (result == QuarantineResult.Changed)
-                {
-                    LastLoadWarning = null;
                     continue;
-                }
 
                 var fileState = result == QuarantineResult.Moved ? SettingsFileState.Corrupt : SettingsFileState.Unreadable;
-                LastLoadWarning = new SettingsLoadWarning(
+                var warning = new SettingsLoadWarning(
                     result == QuarantineResult.Moved ? SettingsLoadWarningKind.Corrupt : SettingsLoadWarningKind.Unreadable,
                     backup,
                     ex.Message);
-                return new(new AppSettings(), fileState, rawMaxItems, maxItemsFieldCount, LastLoadWarning)
+                return new(new AppSettings(), fileState, rawMaxItems, maxItemsFieldCount, warning)
                 {
                     RawVersion = rawVersion,
                     VersionFieldCount = versionFieldCount,
@@ -182,10 +187,9 @@ public sealed class JsonSettingsStore : ISettingsStore
             }
         }
 
-        LastLoadWarning = new SettingsLoadWarning(
-            SettingsLoadWarningKind.Unreadable,
-            Details: "The settings file kept changing while it was being read.");
-        return new(new AppSettings(), SettingsFileState.Unreadable, null, 0, LastLoadWarning);
+        return new(new AppSettings(), SettingsFileState.Unreadable, null, 0,
+            new SettingsLoadWarning(SettingsLoadWarningKind.Unreadable,
+                Details: "The settings file kept changing while it was being read."));
     }
 
     /// <summary>
@@ -248,7 +252,7 @@ public sealed class JsonSettingsStore : ISettingsStore
                     storeIdentityFieldCount++;
                 }
             }
-            settings = ReadRetentionSettingsProjectionV1(document.RootElement, out warning);
+            settings = ReadSettings(document.RootElement, out warning);
         }
         catch (FileNotFoundException)
         {
@@ -318,55 +322,7 @@ public sealed class JsonSettingsStore : ISettingsStore
             parsedMirror);
     }
 
-    private static AppSettings ReadRetentionSettingsProjectionV1(JsonElement root, out SettingsLoadWarning? warning)
-    {
-        JsonElement language = default;
-        JsonElement pin = default;
-        JsonElement legacyPin = default;
-        var hasPin = false;
-
-        // Preserve the old language/pin migration and unrelated typed-field validation.
-        // MaxItems is Int64 in AppSettings, so valid finite limits retain their exact value.
-        using var canonical = new MemoryStream();
-        using (var writer = new Utf8JsonWriter(canonical))
-        {
-            writer.WriteStartObject();
-            foreach (var property in root.EnumerateObject())
-            {
-                if (property.Name.Equals(nameof(AppSettings.Language), StringComparison.OrdinalIgnoreCase))
-                {
-                    language = property.Value;
-                }
-                else if (property.Name.Equals(nameof(AppSettings.OpenPanelPinnedByDefault), StringComparison.OrdinalIgnoreCase))
-                {
-                    pin = property.Value;
-                    hasPin = true;
-                }
-                else if (property.Name.Equals(nameof(AppSettings.KeepPanelOpenAfterPaste), StringComparison.OrdinalIgnoreCase))
-                {
-                    legacyPin = property.Value;
-                }
-                else
-                {
-                    property.WriteTo(writer);
-                }
-            }
-
-            writer.WriteString(nameof(AppSettings.Language), AppSettings.CanonicalLanguage(
-                language.ValueKind == JsonValueKind.String ? language.GetString() : null));
-            writer.WriteBoolean(nameof(AppSettings.OpenPanelPinnedByDefault),
-                (hasPin ? pin : legacyPin).ValueKind == JsonValueKind.True);
-            writer.WriteEndObject();
-        }
-
-        var settings = JsonSerializer.Deserialize<AppSettings>(canonical.ToArray(), JsonOptions)!;
-        warning = null;
-        if (!hasPin && legacyPin.ValueKind is JsonValueKind.True or JsonValueKind.False)
-            warning = new SettingsLoadWarning(SettingsLoadWarningKind.LegacyPanelPinMigrated);
-        return settings;
-    }
-
-    private AppSettings ReadSettings(JsonElement root)
+    private static AppSettings ReadSettings(JsonElement root, out SettingsLoadWarning? warning)
     {
         JsonElement language = default;
         JsonElement pin = default;
@@ -409,10 +365,9 @@ public sealed class JsonSettingsStore : ISettingsStore
         }
 
         var settings = JsonSerializer.Deserialize<AppSettings>(canonical.ToArray(), JsonOptions)!;
-        if (!hasPin && legacyPin.ValueKind is JsonValueKind.True or JsonValueKind.False)
-        {
-            LastLoadWarning = new SettingsLoadWarning(SettingsLoadWarningKind.LegacyPanelPinMigrated);
-        }
+        warning = !hasPin && legacyPin.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? new SettingsLoadWarning(SettingsLoadWarningKind.LegacyPanelPinMigrated)
+            : null;
         return settings;
     }
 
@@ -428,12 +383,12 @@ public sealed class JsonSettingsStore : ISettingsStore
         backup = null;
         try
         {
-            if (!File.Exists(_path)) return QuarantineResult.Changed;
             var currentVersion = File.ReadAllBytes(_path);
             if (!currentVersion.AsSpan().SequenceEqual(expectedVersion)) return QuarantineResult.Changed;
 
-            backup = _path + ".corrupt-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N");
-            File.Move(_path, backup);
+            var destination = _path + ".corrupt-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N");
+            File.Move(_path, destination);
+            backup = destination;
             return QuarantineResult.Moved;
         }
         catch (FileNotFoundException)
@@ -487,10 +442,8 @@ public sealed class JsonSettingsStore : ISettingsStore
             throw new ArgumentException("A settings-store identity is required.", nameof(expectedStoreIdentity));
 
         using var pathLock = AcquirePathLock();
-        if (LastLoadWarning?.Kind == SettingsLoadWarningKind.Unreadable)
+        if (_saveMustCreate || LastLoadWarning?.Kind == SettingsLoadWarningKind.Unreadable)
             throw new IOException("Settings cannot be merged until they have been successfully reloaded.");
-        if (!File.Exists(_path))
-            throw new IOException("The latest settings file is missing; an old snapshot cannot be replayed.");
 
         // Read and validate the actual latest bytes while holding the same cooperative gate used
         // by Save and Load. This method never quarantines malformed input or falls back to defaults.
@@ -500,12 +453,14 @@ public sealed class JsonSettingsStore : ISettingsStore
         using var latestDocument = JsonDocument.Parse(latestText.ReadToEnd());
         var latestRoot = latestDocument.RootElement;
         var latestProperties = ReadUniqueProperties(latestRoot, "latest settings");
+        _ = ReadSettings(latestRoot, out _);
         using var baselineDocument = JsonDocument.Parse(JsonSerializer.Serialize(baseline, JsonOptions));
         using var draftDocument = JsonDocument.Parse(JsonSerializer.Serialize(draft, JsonOptions));
         var baselineProperties = ReadUniqueProperties(baselineDocument.RootElement, "baseline settings");
         var draftProperties = ReadUniqueProperties(draftDocument.RootElement, "draft settings");
 
         var changedFields = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
+        var addStartWithWindows = false;
         var candidateNames = new HashSet<string>(baselineProperties.Keys, StringComparer.OrdinalIgnoreCase);
         candidateNames.UnionWith(draftProperties.Keys);
         foreach (var name in candidateNames)
@@ -520,7 +475,15 @@ public sealed class JsonSettingsStore : ISettingsStore
             if (IsRetentionMirrorField(name) || name.Equals(nameof(AppSettings.Version), StringComparison.OrdinalIgnoreCase))
                 continue;
             if (!latestProperties.TryGetValue(name, out var latestValue))
+            {
+                if (_canMigrateStartWithWindows && name == nameof(AppSettings.StartWithWindows)
+                    && baselineValue.ValueKind == JsonValueKind.False && draftValue.ValueKind == JsonValueKind.True)
+                {
+                    addStartWithWindows = true;
+                    continue;
+                }
                 throw new InvalidDataException($"Latest settings are missing the edited field '{name}'.");
+            }
             if (JsonValuesEqual(latestValue, draftValue))
                 continue; // This edit has already been applied by another writer.
             if (!JsonValuesEqual(latestValue, baselineValue))
@@ -588,6 +551,8 @@ public sealed class JsonSettingsStore : ISettingsStore
                 else
                     property.Value.WriteTo(writer);
             }
+            if (addStartWithWindows)
+                writer.WriteBoolean(nameof(AppSettings.StartWithWindows), true);
             if (policy is not null)
             {
                 foreach (var mirrorField in new[]
@@ -616,6 +581,8 @@ public sealed class JsonSettingsStore : ISettingsStore
                 stream.Flush(flushToDisk: true);
             }
             File.Move(temp, _path, overwrite: true);
+            if (addStartWithWindows || latestProperties.ContainsKey(nameof(AppSettings.StartWithWindows)))
+                _canMigrateStartWithWindows = false;
         }
         catch
         {
@@ -724,7 +691,9 @@ public sealed class JsonSettingsStore : ISettingsStore
                 stream.Flush(flushToDisk: true);
             }
 
-            File.Move(temp, _path, overwrite: true);
+            File.Move(temp, _path, overwrite: !_saveMustCreate);
+            _saveMustCreate = false;
+            _canMigrateStartWithWindows = false;
         }
         catch
         {

@@ -53,7 +53,7 @@ public interface IClipRepository
     {
         var item = await GetAsync(id, cancellationToken).ConfigureAwait(false);
         if (item is null) return null;
-        var snapshot = ClipSnapshot.Copy(item);
+        var snapshot = item.Clone();
         await DeleteAsync(id, cancellationToken).ConfigureAwait(false);
         return snapshot;
     }
@@ -68,18 +68,18 @@ public interface IClipRepository
         var byId = await GetAsync(snapshot.Id, cancellationToken).ConfigureAwait(false);
         if (byId is not null)
             return new(ClipSnapshot.IsIdConflict(byId, snapshot) ? ClipRestoreStatus.IdConflict : ClipRestoreStatus.AlreadyExists,
-                ClipSnapshot.Copy(byId));
+                byId.Clone());
         var all = await QueryAsync(ClipFilter.All, null, int.MaxValue, cancellationToken).ConfigureAwait(false);
         var byHash = all.FirstOrDefault(item => item.Hash == snapshot.Hash);
-        if (byHash is not null) return new(ClipRestoreStatus.AlreadyExists, ClipSnapshot.Copy(byHash));
-        var copy = ClipSnapshot.Copy(snapshot);
+        if (byHash is not null) return new(ClipRestoreStatus.AlreadyExists, byHash.Clone());
+        var copy = snapshot.Clone();
         if (copy.CollectionId is not null)
         {
             var collections = await GetCollectionsAsync(cancellationToken).ConfigureAwait(false);
             if (!collections.Any(collection => collection.Id == copy.CollectionId)) copy.CollectionId = null;
         }
         var restored = await AddOrTouchAsync(copy, cancellationToken).ConfigureAwait(false);
-        return new(ClipRestoreStatus.Restored, ClipSnapshot.Copy(restored));
+        return new(ClipRestoreStatus.Restored, restored.Clone());
     }
 
     /// <summary>False clears only ordinary rows; true explicitly clears every row but keeps collections.</summary>

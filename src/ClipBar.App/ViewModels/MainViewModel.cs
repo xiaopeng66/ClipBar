@@ -24,7 +24,7 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly ImageReleaseCoordinator _images;
     private readonly SemaphoreSlim _mutationGate = new(1, 1);
     private readonly SemaphoreSlim _queryGate = new(1, 1);
-    private HistoryItems _items = [];
+    private ObservableCollection<ClipItemViewModel> _items = [];
     private CancellationTokenSource? _refreshCts;
     private bool _refreshPending;
     private int _refreshVersion;
@@ -52,6 +52,7 @@ public sealed partial class MainViewModel : ObservableObject
         _images = imageTrash is null ? ImageReleaseCoordinator.For(repository) : new ImageReleaseCoordinator(repository, imageTrash);
         _log = log ?? AppLog.Write;
         _hotkeyText = settings().Hotkey;
+        _notifiedSource = _sources[0];
 
         ItemsView = CollectionViewSource.GetDefaultView(Items);
         ItemsView.GroupDescriptions.Add(new HistoryGroupDescription());
@@ -59,28 +60,18 @@ public sealed partial class MainViewModel : ObservableObject
 
     public ObservableCollection<ClipItemViewModel> Items => _items;
 
-    internal event EventHandler? HistoryChanged;
-
-    private sealed class HistoryItems : ObservableCollection<ClipItemViewModel>
+    private bool SetPublishedValue<T>(int version, ref T field, T value, string property)
     {
-        public HistoryItems() { }
-        public HistoryItems(IEnumerable<ClipItemViewModel> rows) : base(rows) { }
-
-        public void ReplaceAll(IReadOnlyList<ClipItemViewModel> rows)
-        {
-            CheckReentrancy();
-            Items.Clear();
-            foreach (var row in rows)
-            {
-                Items.Add(row);
-            }
-
-            OnPropertyChanged(new PropertyChangedEventArgs(nameof(Count)));
-            OnPropertyChanged(new PropertyChangedEventArgs("Item[]"));
-            // WPF's grouped ListCollectionView supports Reset, not range Add/Remove events.
-            OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
-        }
+        var previous = field;
+        if (version != _refreshVersion || EqualityComparer<T>.Default.Equals(previous, value)) return false;
+        OnPropertyChanging(property);
+        if (version != _refreshVersion || !EqualityComparer<T>.Default.Equals(field, previous)) return false;
+        field = value;
+        OnPropertyChanged(property);
+        return true;
     }
+
+    internal event EventHandler? HistoryChanged;
 
     /// <summary>
     /// Image preview size from 设置. Pushed into every row so its layout is decided in the view
@@ -119,24 +110,78 @@ public sealed partial class MainViewModel : ObservableObject
     public const string SourceAllId = HistorySource.All;
     public const string SourceUnknownId = HistorySource.Unknown;
 
-    /// <summary>Display labels never participate in source-filter identity.</summary>
-    public ObservableCollection<SourceOption> SourceOptions { get; } = [new(SourceAllId, L.Get("Source.All"))];
+    private sealed class OptionList<TOption> : ObservableCollection<TOption> where TOption : class
+    {
+        private static readonly PropertyChangedEventArgs CountArgs = new(nameof(Count));
+        private static readonly PropertyChangedEventArgs IndexerArgs = new("Item[]");
+        private static readonly NotifyCollectionChangedEventArgs ResetArgs = new(NotifyCollectionChangedAction.Reset);
+        private bool _notifying;
+        private bool _pending;
 
-    [ObservableProperty]
+        internal void ResetTo(IEnumerable<TOption> options, TOption? extra = null)
+        {
+            Items.Clear();
+            if (Items is List<TOption> list) list.AddRange(options);
+            else foreach (var option in options) Items.Add(option);
+            if (extra is not null) Items.Add(extra);
+            _pending = true;
+            if (_notifying) return;
+            _notifying = true;
+            try
+            {
+                while (_pending)
+                {
+                    _pending = false;
+                    OnPropertyChanged(CountArgs);
+                    if (_pending) continue;
+                    OnPropertyChanged(IndexerArgs);
+                    if (_pending) continue;
+                    OnCollectionChanged(ResetArgs);
+                }
+            }
+            finally { _notifying = false; }
+        }
+    }
+
+    private readonly OptionList<SourceOption> _sources = [new(SourceAllId, L.Get("Source.All"))];
+    public ObservableCollection<SourceOption> SourceOptions => _sources;
+
+    private int _sourceIntent;
     private string _selectedSource = SourceAllId;
-
-    private bool _updatingSources;
+    private SourceOption? _notifiedSource;
+    public string SelectedSource
+    {
+        get => _selectedSource;
+        set
+        {
+            var source = string.IsNullOrEmpty(value) ? SourceAllId : value;
+            if (_selectedSource == source) return;
+            var intent = ++_sourceIntent;
+            OnPropertyChanging(nameof(SelectedSource));
+            if (_sourceIntent != intent) return;
+            _selectedSource = source;
+            var version = _refreshVersion;
+            OnPropertyChanged(nameof(IsSourceFiltered));
+            NotifySelectedSourceLabel(SelectedSourceOption);
+            if (version == _refreshVersion) FireAndForget(() => RefreshCoreAsync(debounce: false, invalidate: false));
+            OnPropertyChanged(nameof(SelectedSource));
+        }
+    }
 
     public bool IsSourceFiltered => !string.IsNullOrEmpty(SelectedSource) && SelectedSource != SourceAllId;
 
-    public string SelectedSourceLabel => SourceOptions.FirstOrDefault(option => option.Id == SelectedSource)?.Label
-        ?? SourceLabelForIdentity(SelectedSource);
+    private SourceOption SelectedSourceOption => _sources.FirstOrDefault(option => option.Id == SelectedSource)
+        ?? (_sourceDuringReset?.Id == SelectedSource ? _sourceDuringReset
+            : new SourceOption(SelectedSource, SourceLabelForIdentity(SelectedSource)));
 
-    partial void OnSelectedSourceChanged(string value)
+    public string SelectedSourceLabel => SelectedSourceOption.Label;
+
+    private void NotifySelectedSourceLabel(SourceOption selected)
     {
-        OnPropertyChanged(nameof(IsSourceFiltered));
+        if (_notifiedSource == selected) return;
+        _notifiedSource = selected;
         OnPropertyChanged(nameof(SelectedSourceLabel));
-        if (!_updatingSources) FireAndForget(() => RefreshCoreAsync(debounce: false, invalidate: false));
+        if (_notifiedSource != SelectedSourceOption) _notifiedSource = null;
     }
 
     public static string SourceIdentity(ClipItem item) => HistorySource.GetIdentity(item.SourceApp);
@@ -145,8 +190,14 @@ public sealed partial class MainViewModel : ObservableObject
     public static string SourceDisplayName(ClipItem item)
         => FormatSourceName(HistorySource.NormalizeName(item.SourceApp), L.Get("Source.Unknown"));
 
-    private static string FormatSourceName(string? name, string unknown)
-        => name is null ? unknown : char.ToUpperInvariant(name[0]) + name[1..];
+    private static string FormatSourceName(string? name, string unknown, string? existing = null)
+    {
+        if (name is null) return unknown;
+        var initial = char.ToUpperInvariant(name[0]);
+        if (existing is { Length: > 0 } && existing[0] == initial && name.AsSpan(1).SequenceEqual(existing.AsSpan(1)))
+            return existing;
+        return initial == name[0] ? name : string.Concat(new ReadOnlySpan<char>(in initial), name.AsSpan(1));
+    }
 
     private static string SourceLabelForIdentity(string? id)
         => string.IsNullOrEmpty(id) || id == SourceAllId ? L.Get("Source.All")
@@ -157,13 +208,21 @@ public sealed partial class MainViewModel : ObservableObject
         => string.IsNullOrEmpty(selected) || selected == SourceAllId
             || string.Equals(SourceIdentity(item), selected, StringComparison.OrdinalIgnoreCase);
 
-    public ObservableCollection<CollectionOption> CollectionOptions { get; } = [new(null, L.Get("Favorites.All"), 0)];
+    private readonly OptionList<CollectionOption> _collections = [new(null, L.Get("Favorites.All"), 0)];
+    public ObservableCollection<CollectionOption> CollectionOptions => _collections;
 
     [ObservableProperty]
     private string? _selectedCollectionId;
 
-    [ObservableProperty]
     private int _collectionTotalCount;
+    public int CollectionTotalCount
+    {
+        get => _collectionTotalCount;
+        set
+        {
+            if (SetProperty(ref _collectionTotalCount, value)) NotifyCollectionTooltip();
+        }
+    }
 
     public int CollectionMatchCount => Items.Count;
     public bool IsCollectionFiltered => SelectedCollectionId is not null;
@@ -171,36 +230,46 @@ public sealed partial class MainViewModel : ObservableObject
         ?? L.Get("Favorites.All");
     public string CollectionFilterTooltip => L.Format("Favorites.FilterTooltip", SelectedCollectionLabel, CollectionTotalCount, CollectionMatchCount);
 
+    private void NotifyCollectionTooltip()
+    {
+        _matchTooltipPending = false;
+        OnPropertyChanged(nameof(CollectionFilterTooltip));
+    }
+
     internal IClipRepository Repository => _repository;
 
     partial void OnSelectedCollectionIdChanged(string? value)
     {
+        var version = _refreshVersion;
         OnPropertyChanged(nameof(IsCollectionFiltered));
         OnPropertyChanged(nameof(SelectedCollectionLabel));
-        OnPropertyChanged(nameof(CollectionFilterTooltip));
-        FireAndForget(() => RefreshCoreAsync(debounce: false, invalidate: false));
+        NotifyCollectionTooltip();
+        if (version == _refreshVersion) FireAndForget(() => RefreshCoreAsync(debounce: false, invalidate: false));
     }
 
-    partial void OnCollectionTotalCountChanged(int value) => OnPropertyChanged(nameof(CollectionFilterTooltip));
-
-    private void UpdateCollectionOptions(IReadOnlyList<ClipCollection> collections, int total)
+    private void UpdateCollectionOptions(IReadOnlyList<ClipCollection> collections, int total, int version)
     {
         var desired = new List<CollectionOption> { new(null, L.Get("Favorites.All"), total) };
         desired.AddRange(collections.Select(collection => new CollectionOption(collection.Id, collection.Name, collection.ItemCount)));
         if (!CollectionOptions.SequenceEqual(desired))
         {
-            CollectionOptions.Clear();
-            foreach (var option in desired) CollectionOptions.Add(option);
+            _collections.ResetTo(desired);
+            if (version != _refreshVersion) return;
         }
-        if (SelectedCollectionId is not null && !collections.Any(collection => collection.Id == SelectedCollectionId))
+        var selected = CollectionOptions.FirstOrDefault(option => option.Id == SelectedCollectionId);
+        if (SetPublishedValue(version, ref _collectionTotalCount, selected?.ItemCount ?? total, nameof(CollectionTotalCount)))
+            NotifyCollectionTooltip();
+        if (version != _refreshVersion) return;
+        if (selected is null && SelectedCollectionId is not null)
         {
             // Deleting a folder leaves its content in history. Only this scope falls back;
             // source, search, type and explicit selection continue through the normal refresh.
             SelectedCollectionId = null;
+            return;
         }
-        CollectionTotalCount = CollectionOptions.FirstOrDefault(option => option.Id == SelectedCollectionId)?.ItemCount ?? total;
         OnPropertyChanged(nameof(SelectedCollectionLabel));
-        OnPropertyChanged(nameof(CollectionFilterTooltip));
+        if (version != _refreshVersion) return;
+        NotifyCollectionTooltip();
     }
 
     public ICollectionView ItemsView { get; private set; }
@@ -208,6 +277,7 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private string _searchText = string.Empty;
 
+    private int _filterIntent;
     private ClipFilter _selectedFilter = ClipFilter.All;
 
     public ClipFilter SelectedFilter
@@ -224,18 +294,40 @@ public sealed partial class MainViewModel : ObservableObject
                 timing.Record(FilterSwitchTimingStage.SameFilterNoOp, value, generation: _refreshVersion);
             return;
         }
+        var intent = ++_filterIntent;
         OnPropertyChanging(nameof(SelectedFilter));
+        if (_filterIntent != intent) return;
         _selectedFilter = value;
         FireAndForget(() => RefreshCoreAsync(debounce: false, invalidate: false,
-            notifyFilterChanged: true, yieldToInput: yieldToInput));
+            requestedPage: FirstPage, notifyFilterChanged: true, yieldToInput: yieldToInput));
     }
 
-    [ObservableProperty]
     private ClipItemViewModel? _selectedItem;
+    public ClipItemViewModel? SelectedItem
+    {
+        get => _selectedItem;
+        set
+        {
+            var previous = _selectedItem;
+            if (ReferenceEquals(previous, value)) return;
+            OnPropertyChanging();
+            if (!ReferenceEquals(_selectedItem, previous)) return;
+            if (value is not null && (_activeViewReusable
+                ? !ReferenceEquals(FindCurrentItem(value.Id), value) : !Items.Contains(value))) return;
+            _selectedItem = value;
+            OnPropertyChanged();
+        }
+    }
 
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(HistoryEmptyText), nameof(ShowHistoryEmptyHints), nameof(IsHistoryEmptyStateVisible))]
     private bool _isEmpty;
+    public bool IsEmpty
+    {
+        get => _isEmpty;
+        set
+        {
+            if (SetProperty(ref _isEmpty, value)) NotifyHistoryEmptyState(_refreshVersion);
+        }
+    }
 
     /// <summary>Only the successfully published, current history scope may explain an empty list.</summary>
     public bool IsHistoryEmptyStateVisible => IsEmpty && CanInteractWithHistory;
@@ -263,11 +355,19 @@ public sealed partial class MainViewModel : ObservableObject
     private PendingUndo? _pendingUndo;
     private CancellationTokenSource? _undoCts;
 
-    [ObservableProperty]
     private string _countText = L.Format("History.Count", 0);
+    public string CountText
+    {
+        get => _countText;
+        set => SetProperty(ref _countText, value);
+    }
 
-    [ObservableProperty]
     private string _hotkeyText;
+    public string HotkeyText
+    {
+        get => _hotkeyText;
+        set => SetProperty(ref _hotkeyText, value);
+    }
 
     partial void OnSearchTextChanged(string value)
     {
@@ -686,7 +786,7 @@ public sealed partial class MainViewModel : ObservableObject
                 try { observer(this, EventArgs.Empty); }
                 catch (Exception ex)
                 {
-                    try { _log("History notification failed after committed mutation: " + ex); }
+                    try { _log("History notification failed after committed mutation: " + AppLog.DescribeError(ex)); }
                     catch { /* Diagnostics cannot suppress the remaining observers or refresh. */ }
                 }
             }
@@ -701,7 +801,7 @@ public sealed partial class MainViewModel : ObservableObject
             catch (Exception feedbackError)
             {
                 // A notification failure cannot reclassify a committed write as a failed mutation.
-                try { _log("Refresh failed after committed mutation: " + ex + "; feedback failed: " + feedbackError); }
+                try { _log($"Refresh failed after committed mutation: {AppLog.DescribeError(ex)}; feedback failed: {AppLog.DescribeError(feedbackError)}"); }
                 catch { }
             }
         }
@@ -709,7 +809,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     private void ReportCleanupFailure(Exception exception)
     {
-        try { _log("Image cleanup deferred after committed mutation: " + exception); }
+        try { _log("Image cleanup deferred after committed mutation: " + AppLog.DescribeError(exception)); }
         catch { /* Cleanup diagnostics cannot suppress the committed mutation's refresh. */ }
     }
 
@@ -723,7 +823,7 @@ public sealed partial class MainViewModel : ObservableObject
         {
             try
             {
-                _log($"ERROR reporting history mutation failure: {reportError}");
+                _log($"ERROR reporting history mutation failure: {AppLog.DescribeError(reportError)}");
             }
             catch
             {

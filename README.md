@@ -31,9 +31,11 @@
 | 文件 | 说明 |
 | --- | --- |
 | `ClipBar-Setup-*.exe` | **推荐**。按用户安装，创建开始菜单快捷方式和卸载入口，无需管理员权限。卸载时保留历史与设置。 |
-| `ClipBar-win-x64.exe` | 自包含便携版，双击即可使用，无需预装 .NET。 |
+| `ClipBar-win-x64.exe` | 自包含免安装版，无需预装 .NET。历史默认仍保存在本机，随身携带数据请先配置便携模式。 |
 | `ClipBar-lite-win-x64.exe` | 轻量版，需安装与项目目标框架匹配的 [.NET 桌面运行时](https://dotnet.microsoft.com/download/dotnet)（x64）。 |
 | `SHA256SUMS.txt` | 以上三个文件的 SHA-256 校验值。 |
+
+安装时开机启动默认不勾选。多个副本和数据目录共用同一个 Windows 启动项；安装器不会覆盖已有启动项。切换副本或配置前，请先在原副本和原数据目录下关闭开机启动，再在新配置中开启。旧版 `Clipboard11` 启动项不会自动删除。临时回退到默认数据目录时，程序保留原有偏好，暂停检查和修改启动项。
 
 ### 从源码构建
 
@@ -46,19 +48,22 @@ $workspace = Split-Path $PWD -Parent
 
 自包含版和轻量版分别输出到 `clipbar-build\standard\ClipBar.exe` 和 `clipbar-build\lite\ClipBar.exe`。分发文件和校验清单位于 `clipbar-build\release-assets\`。需要离线构建时，可直接调用 `scripts/package.ps1`，用 `PackageSource` 指定本地 NuGet 源。路径须为绝对路径，不含 `..`。
 
-如需安装包，安装 [Inno Setup](https://jrsoftware.org/isdl.php)，在同一窗口用刚生成的自包含版执行以下命令。脚本会把安装包的校验值追加到 `release-assets\SHA256SUMS.txt`。
+构建还会生成 `clipbar-build\manifest.json`，记录版本、SDK、源码输入摘要和两个分发文件的大小与 SHA-256。保留完整目录，勿混用不同批次的文件。清单用于核对本地构建，不是发布者签名。
+
+如需安装包，安装 [Inno Setup 6](https://jrsoftware.org/isdl.php)，在同一窗口用刚生成的 `standard` 自包含版执行以下命令。`installer` 目录须尚不存在。脚本核对版本、清单和分发文件后编译安装包，成功时更新同一构建的 `release-assets\SHA256SUMS.txt`。
 
 ```powershell
-$src = Join-Path $workspace 'clipbar-build\release-assets\ClipBar-win-x64.exe'
+$src = Join-Path $workspace 'clipbar-build\standard\ClipBar.exe'
 $dst = Join-Path $workspace 'clipbar-build\installer'
-.\scripts\build-installer.ps1 -SourceExe $src -OutputDirectory $dst
+$version = (Get-Content -LiteralPath (Join-Path $workspace 'clipbar-build\manifest.json') -Raw | ConvertFrom-Json).version
+.\scripts\build-installer.ps1 -SourceExe $src -OutputDirectory $dst -Version $version
 ```
 
 ## 常见用法
 
 1. 启动 ClipBar，复制一段文字、图片或文件。
 2. 在需要粘贴的位置按 `Win+Alt+V` 唤出主面板，输入关键词或按类型、来源和收藏夹筛选。
-3. 单击条目或按 `Enter`。主面板会先复制内容，再尝试贴回原来的输入框。可在设置中关闭自动粘贴，只复制内容。
+3. 单击条目或按 `Enter`。主面板会先复制内容，再尝试贴回原来的输入框。在设置中关闭主面板自动粘贴后，只复制内容，成功时不弹提示。
 
 | 快捷键 | 作用 |
 | --- | --- |
@@ -67,12 +72,17 @@ $dst = Join-Path $workspace 'clipbar-build\installer'
 | `Delete` | 删除选中条目 |
 | `Ctrl+P` | 固定或取消固定记录 |
 | `Ctrl+F` | 聚焦搜索框 |
-| `Esc` | 关闭面板或浮动列表 |
+| `Esc` | 关闭当前有键盘焦点的面板或列表 |
+
+悬停展开的浮动列表会把键盘焦点留给原应用。此时按 `Esc` 可能取消 Excel 中正在编辑的内容。要收起列表，请把指针移出浮动按钮和列表，等它自动收起。
+
+在 Excel 中，选中单元格和在格内编辑是两种状态。如果按 `F2` 编辑时只收到“已复制”提示，请先确认插入点仍在目标位置，再手动按一次 `Ctrl+V`。也可以先把插入点放到公式栏再使用 ClipBar。
 
 ### 查找和整理
 
 - 历史按时间分组，支持搜索文本、文件名和来源应用。结果较多时，可前往首页、上一页、下一页或末页。
 - 在主面板或紧凑列表中悬停可查看已保存的长文本、文件路径或图片。捕获时如有截断，预览会提示。
+- 如果 HTML 富文本曾被截断，复制和粘贴只使用已保存的纯文本，保留制表符、空列和换行。仅纯文本被截断时，普通粘贴仍可使用完整的 HTML。是否分列或保留格式由目标应用决定。
 - 固定常用条目，或通过星标把条目放入收藏夹。删除收藏夹会保留其中的历史记录。误删单条记录后可在底部提示消失前撤销。
 - 右键菜单提供粘贴为纯文本、图片另存为和 Bing 搜索等操作。
 
@@ -87,7 +97,7 @@ $dst = Join-Path $workspace 'clipbar-build\installer'
 
 普通历史保留上限只计算未固定且未收藏的记录。**设为 `0` 会清理现有普通历史，以后新增的普通记录也会立即清理。** 如需全部保留，请勾选「无上限保存历史」。降低上限需要删除记录时，先核对提示中的清理数量。
 
-默认数据目录为 `%LOCALAPPDATA%\ClipBar\`。使用 `--data-dir` 或便携模式时，以「打开数据目录」显示的位置为准。
+默认数据目录为 `%LOCALAPPDATA%\ClipBar\`，安装版和免安装版默认共用。要让数据跟随程序，在首次启动前于可写的程序目录内新建空文件 `portable.marker`，程序将使用同目录下的 `data\`。显式传入的 `--data-dir` 优先于此标记。指定目录不可用时可能回退到默认目录，请留意提示并用「打开数据目录」确认位置。
 
 ```text
 history.db     剪贴板历史（SQLite）

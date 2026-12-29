@@ -7,35 +7,39 @@ namespace ClipBar.App.Controls;
 /// <summary>Lets a fitting history subtitle keep the same native text layout as the row changes width.</summary>
 public sealed class HistorySubtitleHost : Decorator
 {
-    private TextBlock? _measuredText;
-    private double _fitWidth;
+    private TextBlock? _clippedText;
+    private double _clippedWidth;
     private double _arrangeWidth;
 
     protected override Size MeasureOverride(Size constraint)
     {
-        _arrangeWidth = double.PositiveInfinity;
         if (Child is not TextBlock { TextWrapping: TextWrapping.NoWrap, TextAlignment: TextAlignment.Left,
             FlowDirection: FlowDirection.LeftToRight, Background: null } text || !double.IsPositiveInfinity(constraint.Height))
         {
-            _measuredText = null;
+            _clippedText = null;
+            _arrangeWidth = double.PositiveInfinity;
             return base.MeasureOverride(constraint);
         }
 
-        // The last fit threshold is only a hint to avoid probing on every narrow width.
-        // A fitting result always comes from a current WPF Measure, including after a rebind.
-        if (!ReferenceEquals(_measuredText, text) || !text.IsMeasureValid || constraint.Width >= _fitWidth)
+        if (ReferenceEquals(_clippedText, text) && constraint.Width <= _clippedWidth)
         {
-            text.Measure(new Size(double.PositiveInfinity, constraint.Height));
-            // DesiredSize can round down to a device pixel; leave room for the unrounded line.
-            _fitWidth = text.DesiredSize.Width + 1 / VisualTreeHelper.GetDpi(text).DpiScaleX;
-            _measuredText = text;
-            if (constraint.Width >= _fitWidth)
-            {
-                _arrangeWidth = _fitWidth;
-                return text.DesiredSize;
-            }
+            _clippedWidth = constraint.Width;
+            return base.MeasureOverride(constraint);
         }
 
+        text.Measure(new Size(double.PositiveInfinity, constraint.Height));
+        // DesiredSize can round down to a device pixel; leave room for the unrounded line.
+        var fitWidth = text.DesiredSize.Width + 1 / VisualTreeHelper.GetDpi(text).DpiScaleX;
+        if (constraint.Width >= fitWidth)
+        {
+            _clippedText = null;
+            _arrangeWidth = fitWidth;
+            return text.DesiredSize;
+        }
+
+        _clippedText = text;
+        _clippedWidth = constraint.Width;
+        _arrangeWidth = double.PositiveInfinity;
         return base.MeasureOverride(constraint);
     }
 

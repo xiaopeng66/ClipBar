@@ -1,9 +1,7 @@
 using System.Windows.Interop;
-using ClipBar.App.Localization;
 using ClipBar.App.Platform;
 using ClipBar.App.Services;
 using ClipBar.Core.Models;
-using Wpf.Ui.Controls;
 
 namespace ClipBar.App;
 
@@ -12,6 +10,7 @@ public partial class MainWindow
     private readonly SemaphoreSlim _pasteGate = new(1, 1);
     private CancellationTokenSource? _activePasteCancellation;
     private ShowFocus _showFocus;
+    private long _clipMenuRequestVersion;
     private PinnedRowPress? _mouseActivationCandidate;
     private PinnedRowPress? _pinnedRowPress;
 
@@ -22,9 +21,14 @@ public partial class MainWindow
 
     private readonly record struct ShowFocus(PasteTargetIdentity Target, long TargetRevision, uint ClipboardSequence,
         FocusedPasteResult Result);
+    private sealed record PasteSource(PasteWindowSnapshot Origin, PasteTargetIdentity Target, long TargetRevision,
+        uint ClipboardSequence, bool Automatic, bool ShowProofSelected, FocusedPasteResult Proof);
     private sealed record PinnedRowPress(PointerSelectionTarget Row, long IssuedAt, PasteTargetIdentity Target,
-        long Generation, long ShowRequest, long TargetRevision, long HistoryEpoch, uint ClipboardSequence,
-        bool BoundToRoutedDown = false);
+        long Generation, long ShowRequest, long TargetRevision, long HistoryEpoch, long PinRevision, uint ClipboardSequence,
+        bool BoundToRoutedDown = false, Task<FocusedPasteResult>? FieldCapture = null);
+
+    private bool HasCurrentPressPolicy(PinnedRowPress press)
+        => press.PinRevision == _panelSession.PinRevision && CanFencePanelActivation;
 
     internal async Task CapturePanelShowFocusAsync(PasteWindowSnapshot origin, long generation, long showRequest)
     {
@@ -39,7 +43,7 @@ public partial class MainWindow
         if (proof is null) { Skipped(MainPasteTraceReason.ProofUnavailable); return; }
         if (!origin.IsForeground) { Skipped(MainPasteTraceReason.OriginNotForeground); return; }
         if (target == default) { Skipped(MainPasteTraceReason.NoTarget); return; }
-        if (PasteTarget.HasVerifiedFocus(target)) { Skipped(MainPasteTraceReason.Bypassed); return; }
+        if (!PasteTarget.ShouldProbeFocusedField(target)) { Skipped(MainPasteTraceReason.Bypassed); return; }
         if (!_settings().PasteOnClick) { Skipped(MainPasteTraceReason.CopyOnly); return; }
         if (!IsCurrentPanelShow(generation, showRequest)) { Skipped(MainPasteTraceReason.ShowChanged); return; }
 
@@ -50,6 +54,7 @@ public partial class MainWindow
             ? PasteFailure.SessionCancelled
             : sequence == 0 || sequence != proof.ClipboardSequence ? PasteFailure.ClipboardChanged : PasteFailure.None;
         var result = await proof.CaptureAsync(target, SelfProcessId, CheckRequest, token).ConfigureAwait(true);
+        result = FocusedPasteProof.WithNativeFallback(target, result);
         var accepted = IsCurrentPanelShow(generation, showRequest) && revision == _pasteTargets.Revision;
         if (accepted) _showFocus = new(target, revision, sequence, result);
         TraceMainPaste(new()
@@ -132,7 +137,7 @@ public partial class MainWindow
             // keeps this gesture from capturing a different target at routed Down or Up.
             keepInactive = true;
             var candidate = new PinnedRowPress(row, Environment.TickCount64, default,
-                generation, showRequest, revision, historyEpoch, ClipboardSequence: 0);
+                generation, showRequest, revision, historyEpoch, _panelSession.PinRevision, ClipboardSequence: 0);
             _mouseActivationCandidate = candidate;
             if (_pasteService.MainFocusedPaste is not { } proof) return Refuse(MainPasteTraceReason.ProofUnavailable);
             var foregroundMissing = origin.Window == IntPtr.Zero;
@@ -149,8 +154,6 @@ public partial class MainWindow
             if (revision != _pasteTargets.Revision) return Refuse(MainPasteTraceReason.RevisionChanged);
             if (historyEpoch != _historyEpoch) return Refuse(MainPasteTraceReason.HistoryChanged);
 
-            // Only cheap metadata in WndProc. Routed Down must claim the exact press, and only
-            // its valid same-row routed Up can start bounded UIA and a clipboard transaction.
             _mouseActivationCandidate = candidate with { Target = target, ClipboardSequence = sequence };
             trace = trace with { Reason = MainPasteTraceReason.TicketIssued, Ticket = true };
             return true;
@@ -171,8 +174,8 @@ public partial class MainWindow
         var press = _pinnedRowPress is { BoundToRoutedDown: true } bound ? bound : _mouseActivationCandidate;
         if (press is null || press.Target == default || (!press.BoundToRoutedDown
                 && Environment.TickCount64 - press.IssuedAt > MouseActivationTicketMilliseconds)
-            || !IsCurrentPanelShow(press.Generation, press.ShowRequest) || !_panelSession.HasCompletedShow
-            || !IsPanelPinned || !_settings().PasteOnClick || !ViewModel.CanInteractWithHistory
+            || !IsCurrentPanelShow(press.Generation, press.ShowRequest) || !HasCurrentPressPolicy(press)
+            || !ViewModel.CanInteractWithHistory
             || press.TargetRevision != _pasteTargets.Revision || press.HistoryEpoch != _historyEpoch
             || HistoryList.PointerInput.EligiblePressTarget(press.Row.Element) != press.Row
             || _pasteService.MainFocusedPaste is not { } proof
@@ -182,7 +185,8 @@ public partial class MainWindow
         // WM_ACTIVATE lParam cannot erase its gesture-bound evidence. Actual activation,
         // changed window identity or any request/session/clipboard change is NOT exempt.
         return origin.IsForeground && PasteTarget.IsSameWindow(press.Target, origin, SelfProcessId)
-            && proof.IsWindowCurrent(press.Target, SelfProcessId) && proof.ForegroundWindow == press.Target.Window
+            && PasteTarget.IsSameWindow(press.Target, proof.SnapshotWindow(press.Target), SelfProcessId)
+            && proof.ForegroundWindow == press.Target.Window
             && press.TargetRevision == _pasteTargets.Revision;
     }
 
@@ -204,8 +208,8 @@ public partial class MainWindow
             // A sent WM_MOUSEACTIVATE does not share the queued WPF Down's timestamp.
             if (candidate.ClipboardSequence == 0 || candidate.Row != row || candidate.HistoryEpoch != _historyEpoch
                 || Environment.TickCount64 - candidate.IssuedAt > MouseActivationTicketMilliseconds
-                || !IsCurrentPanelShow(candidate.Generation, candidate.ShowRequest) || !IsPanelPinned
-                || !_settings().PasteOnClick || _pasteService.MainFocusedPaste is not { } proof) return;
+                || !IsCurrentPanelShow(candidate.Generation, candidate.ShowRequest) || !HasCurrentPressPolicy(candidate)
+                || _pasteService.MainFocusedPaste is not { } proof) return;
 
             var target = candidate.Target;
             if (target == default)
@@ -217,7 +221,7 @@ public partial class MainWindow
             if (candidate.TargetRevision != _pasteTargets.Revision
                 || proof.ClipboardSequence != candidate.ClipboardSequence
                 || (target != default && proof.ForegroundWindow != target.Window)) return;
-            _pinnedRowPress = candidate with { Target = target, BoundToRoutedDown = true };
+            _pinnedRowPress = BindPinnedRowPress(candidate with { Target = target });
         }
         finally
         {
@@ -241,7 +245,7 @@ public partial class MainWindow
         var revision = _pasteTargets.Revision;
         var historyEpoch = _historyEpoch;
         var press = new PinnedRowPress(row, Environment.TickCount64, default, generation, showRequest,
-            revision, historyEpoch, ClipboardSequence: 0);
+            revision, historyEpoch, _panelSession.PinRevision, ClipboardSequence: 0);
         var protectedPress = IsHistoryFocusSuppressed;
         if (!IsCurrentPanelShow(generation, showRequest) || _pasteService.MainFocusedPaste is not { } proof)
             return protectedPress ? press : null;
@@ -254,19 +258,116 @@ public partial class MainWindow
         var sequence = proof.ClipboardSequence;
         press = press with { Target = target, ClipboardSequence = sequence };
         if (sequence == 0 || (target != default && proof.ForegroundWindow != target.Window)
-            || !IsCurrentPanelShow(generation, showRequest) || !CanFencePanelActivation
+            || !IsCurrentPanelShow(generation, showRequest) || !HasCurrentPressPolicy(press)
             || revision != _pasteTargets.Revision || historyEpoch != _historyEpoch
             || !ReferenceEquals(HistoryList.PointerInput.PressedElement, row.Element)
             || HistoryList.PointerInput.EligiblePressTarget(row.Element) != row) return press;
 
         // This snapshot belongs only to the current press, including if its release cancels.
         _showFocus = default;
-        return press with { BoundToRoutedDown = true };
+        return BindPinnedRowPress(press);
+    }
+
+    private PinnedRowPress BindPinnedRowPress(PinnedRowPress press)
+    {
+        var bound = press with { BoundToRoutedDown = true };
+        if (press.Target == default || !PasteTarget.ShouldProbeFocusedField(press.Target)
+            || _pasteService.MainFocusedPaste is not { } proof) return bound;
+        PasteFailure Guard() => !IsCurrentPanelShow(press.Generation, press.ShowRequest) || !HasCurrentPressPolicy(press)
+            || !ViewModel.CanInteractWithHistory || press.HistoryEpoch != _historyEpoch
+            || press.Row.PublicationVersion != HistoryList.Display.PublicationVersion || press.TargetRevision != _pasteTargets.Revision
+            ? PasteFailure.SessionCancelled
+            : press.ClipboardSequence != proof.ClipboardSequence ? PasteFailure.ClipboardChanged : PasteFailure.None;
+        return bound with { FieldCapture = proof.CaptureAsync(press.Target, SelfProcessId, Guard, _panelSession.CancellationToken) };
+    }
+
+    private PasteSource FreezePasteSource(bool automatic, PinnedRowPress? press = null, bool forMenu = false)
+    {
+        if (!automatic) return new(default, default, _pasteTargets.Revision, 0, false, false, default);
+        var sequence = press?.ClipboardSequence ?? _pasteService.ClipboardSequence;
+        var origin = ReadPasteForeground();
+        var onPanel = origin.IsForeground && origin.Window == new WindowInteropHelper(this).Handle
+            && origin.ProcessId == SelfProcessId;
+        var target = press?.Target ?? (forMenu && !onPanel
+            ? origin.IsForeground ? PasteTarget.Capture(origin, SelfProcessId) : default
+            : _pasteTargets.FreezeForRequest(_panelSession, () => origin));
+        var revision = _pasteTargets.Revision;
+        var useShow = press is null && onPanel && target != default
+            && _showFocus.Target == target && _showFocus.TargetRevision == revision;
+        return new(origin, target, revision, useShow ? _showFocus.ClipboardSequence : sequence,
+            true, useShow, useShow ? _showFocus.Result : default);
+    }
+
+    private static bool CancelsPasteWrite(PasteFailure failure) => failure is PasteFailure.ClipboardChanged
+        or PasteFailure.SessionCancelled or PasteFailure.ForegroundChanged or PasteFailure.TargetChanged;
+
+    private PasteFailure CheckPasteSource(PasteSource source, IntPtr expectedForeground, bool verifyNativeFocus)
+    {
+        if (!source.Automatic) return PasteFailure.None;
+        if (CancelsPasteWrite(source.Proof.Failure)) return source.Proof.Failure;
+        if (source.ClipboardSequence == 0 || source.ClipboardSequence != _pasteService.ClipboardSequence)
+            return PasteFailure.ClipboardChanged;
+        if (_pasteService.MainFocusedPaste is not { } proof) return PasteFailure.EnvironmentUnavailable;
+        if (proof.ForegroundWindow != expectedForeground) return PasteFailure.ForegroundChanged;
+        var target = source.Target;
+        var current = target == default ? default : proof.SnapshotWindow(target);
+        if (target != default && !PasteTarget.IsSameWindow(target, current, SelfProcessId)) return PasteFailure.TargetChanged;
+        if (proof.ForegroundWindow != expectedForeground) return PasteFailure.ForegroundChanged;
+        if (proof.ClipboardSequence != source.ClipboardSequence) return PasteFailure.ClipboardChanged;
+        return verifyNativeFocus && target != default && target.Window == expectedForeground
+            ? CheckNativeFocus(target, current) : PasteFailure.None;
+    }
+
+    private static PasteFailure CheckNativeFocus(PasteTargetIdentity target, PasteWindowSnapshot current)
+    {
+        if (!current.IsForeground) return PasteFailure.ForegroundChanged;
+        if (target.Focus == current.Focus) return PasteFailure.None;
+        return PasteTarget.HasVerifiedFocus(target with { Focus = current.Focus })
+            ? PasteFailure.FocusChanged : PasteFailure.FocusUnavailable;
+    }
+
+    private (Action Dispatch, Func<Action> Prepare) BindPlainTextPaste(
+        ClipItem model, bool automatic, bool fromKeyboard, Func<bool> isCurrent)
+    {
+        var publication = HistoryList.Display.PublicationVersion;
+        var source = FreezePasteSource(automatic, forMenu: true);
+        bool Current() => isCurrent() && publication == HistoryList.Display.PublicationVersion
+            && source.TargetRevision == _pasteTargets.Revision && automatic == _settings().PasteOnClick;
+        PasteFailure Guard(bool verifyNativeFocus) => Current()
+            ? CheckPasteSource(source, source.Origin.Window, verifyNativeFocus) : PasteFailure.SessionCancelled;
+        Task<FocusedPasteResult>? capture = null;
+        if (!fromKeyboard && source.Target != default && source.Target.Window == source.Origin.Window
+            && PasteTarget.ShouldProbeFocusedField(source.Target) && _pasteService.MainFocusedPaste is { } proof)
+            capture = proof.CaptureAsync(source.Target, SelfProcessId, () => Guard(true), _panelSession.CancellationToken);
+
+        PasteSource? clicked = null;
+        void Dispatch()
+        {
+            if (clicked is not { } frozen) return;
+            clicked = null;
+            if (Current()) _ = PasteItemCore(model, plainTextOnly: true, menuSource: frozen);
+        }
+
+        Action Prepare()
+        {
+            var result = source.Proof;
+            if (capture is not null)
+            {
+                result = capture.IsCompletedSuccessfully
+                    ? FocusedPasteProof.WithNativeFallback(source.Target, capture.Result)
+                    : FocusedPasteResult.Refused(PasteFailure.FocusProbeUnavailable);
+            }
+            var failure = fromKeyboard ? PasteFailure.None : Guard(result.Failure == PasteFailure.None);
+            if (failure != PasteFailure.None) result = FocusedPasteResult.Refused(failure);
+            clicked = source with { Proof = result };
+            return Dispatch;
+        }
+        return (Dispatch, Prepare);
     }
 
     private async void PasteItem(ClipItem item) => await PasteItemCore(item, plainTextOnly: false);
 
-    private async Task PasteItemCore(ClipItem item, bool plainTextOnly, PinnedRowPress? press = null)
+    private async Task PasteItemCore(ClipItem item, bool plainTextOnly, PinnedRowPress? press = null, PasteSource? menuSource = null)
     {
         if (press is { BoundToRoutedDown: false } || !_panelSession.IsOpen || _allowClose || !ViewModel.CanInteractWithHistory
             || ViewModel.FindCurrentItem(item.Id) is not { } row || !ReferenceEquals(row.Model, item)) return;
@@ -279,13 +380,12 @@ public partial class MainWindow
         var publication = HistoryList.Display.PublicationVersion;
         var cancellationToken = _panelSession.CancellationToken;
         var panel = new WindowInteropHelper(this).Handle;
-        var origin = ReadPasteForeground();
-        // The non-activating gesture owns its original native focus snapshot. Recapturing
-        // here could silently replace its field while the same top-level editor stayed live.
         var traceTargetBefore = _pasteTargets.Freeze().Window != IntPtr.Zero;
         var traceRevisionBefore = _pasteTargets.Revision;
-        var target = press?.Target ?? _pasteTargets.FreezeForRequest(_panelSession, () => origin);
-        var targetRevision = _pasteTargets.Revision;
+        var source = menuSource ?? FreezePasteSource(_settings().PasteOnClick, press);
+        var origin = source.Origin;
+        var target = source.Target;
+        var targetRevision = source.TargetRevision;
         TraceMainPaste(new()
         {
             Stage = MainPasteTraceStage.RequestFreeze,
@@ -296,38 +396,56 @@ public partial class MainWindow
             Source = press is null ? MainPasteTraceSource.Tracker : MainPasteTraceSource.RowTicket,
             Ticket = press is not null, Bound = press?.BoundToRoutedDown == true,
         }, showRequest);
-        var automaticPaste = _settings().PasteOnClick;
+        var automaticPaste = source.Automatic;
         var proof = _pasteService.MainFocusedPaste;
-        var showProofSelected = press is null && automaticPaste && origin.IsForeground && origin.Window == panel
-            && _showFocus.Target == target && _showFocus.TargetRevision == targetRevision;
-        var showProof = showProofSelected ? _showFocus.Result : default;
+        var showProofSelected = source.ShowProofSelected;
+        var showProof = source.Proof;
         var hasPressTarget = press is not null && target != default;
-        var requiresForeground = hasPressTarget || showProof.Field is not null;
-        var sequence = press?.ClipboardSequence ?? (requiresForeground ? proof!.ClipboardSequence : 0);
-        var expectedForeground = press?.Target.Window ?? panel;
+        var expectedForeground = hasPressTarget ? target.Window : origin.Window;
+        var menuVersion = _clipMenuRequestVersion;
         bool IsRequestCurrent() => !_isClosed && !_allowClose && _panelSession.IsOpen
             && generation == _panelSession.Generation && showRequest == _panelShowRequestVersion
             && targetRevision == _pasteTargets.Revision && !cancellationToken.IsCancellationRequested
+            && (press is null || HasCurrentPressPolicy(press))
+            && (menuSource is null || menuVersion == _clipMenuRequestVersion)
             && historyEpoch == _historyEpoch && publication == HistoryList.Display.PublicationVersion
             && ViewModel.CanInteractWithHistory && ReferenceEquals(ViewModel.FindCurrentItem(item.Id), row)
             && ReferenceEquals(row.Model, item);
+        if (!IsRequestCurrent()) return;
+        if (press is not null && (proof is null || !automaticPaste
+            || (hasPressTarget && (!origin.IsForeground || !PasteTarget.IsSameWindow(target, origin, SelfProcessId)))
+            || press.Generation != generation || press.ShowRequest != showRequest || press.Target != target
+            || !ReferenceEquals(press.Row.Row, row) || press.Row.PublicationVersion != publication
+            || press.TargetRevision != targetRevision || press.HistoryEpoch != historyEpoch)) return;
+
+        var recheckPressField = hasPressTarget && PasteTarget.ShouldProbeFocusedField(target);
+        if (recheckPressField)
+            showProof = press!.FieldCapture is { IsCompletedSuccessfully: true } capture
+                ? FocusedPasteProof.WithNativeFallback(target, capture.Result)
+                : FocusedPasteResult.Refused(PasteFailure.FocusProbeUnavailable);
+        var sendRefusal = showProof.Failure;
+        if (hasPressTarget && sendRefusal == PasteFailure.None)
+            sendRefusal = CheckNativeFocus(target, origin);
+
+        PasteFailure CheckRequest() => IsRequestCurrent()
+            ? CheckPasteSource(source, expectedForeground, verifyNativeFocus: !showProofSelected && sendRefusal == PasteFailure.None)
+            : PasteFailure.SessionCancelled;
         PasteFailure CheckWrite()
         {
-            if (!IsRequestCurrent()) return PasteFailure.SessionCancelled;
-            if (press is null && !requiresForeground) return PasteFailure.None;
-            if (sequence == 0 || proof!.ClipboardSequence != sequence) return PasteFailure.ClipboardChanged;
-            if (!requiresForeground) return PasteFailure.None;
-            if (proof.ForegroundWindow != expectedForeground) return PasteFailure.ForegroundChanged;
-            if (!proof.IsWindowCurrent(target, SelfProcessId)) return PasteFailure.TargetChanged;
-            return proof.ForegroundWindow == expectedForeground ? PasteFailure.None : PasteFailure.ForegroundChanged;
+            var failure = CheckRequest();
+            if (failure is not (PasteFailure.FocusChanged or PasteFailure.FocusUnavailable)) return failure;
+            sendRefusal = failure;
+            return PasteFailure.None;
+        }
+        bool AbortBeforeWrite(PasteFailure failure)
+        {
+            if (failure == PasteFailure.None) return false;
+            if ((press is null || failure == PasteFailure.ClipboardChanged) && IsRequestCurrent())
+                ReportPasteOutcome(PasteOutcome.Cancelled, automaticPaste, failure);
+            return true;
         }
 
-        if (!IsRequestCurrent()) return;
-        if (press is not null && (proof is null || !automaticPaste || !IsPanelPinned
-            || (hasPressTarget && !origin.IsForeground) || press.Generation != generation || press.ShowRequest != showRequest || press.Target != target
-            || !ReferenceEquals(press.Row.Row, row) || press.Row.PublicationVersion != publication
-            || press.TargetRevision != targetRevision || press.HistoryEpoch != historyEpoch
-            || CheckWrite() != PasteFailure.None)) return;
+        if (AbortBeforeWrite(CheckWrite())) return;
 
         using var scope = SuppressAutoHide(restoreOwnerFocus: false);
         CancellationTokenSource? requestCancellation = null;
@@ -336,15 +454,25 @@ public partial class MainWindow
         var traceCompletion = MainPasteTraceReason.Aborted;
         try
         {
-            // Native fields stay bound to their original snapshot. Virtual field proof runs
-            // after routed release, before either queue, while the same root stays foreground.
-            if (hasPressTarget && !PasteTarget.HasVerifiedFocus(target))
+            if (recheckPressField)
             {
-                showProof = await proof!.CaptureAsync(target, SelfProcessId, CheckWrite, cancellationToken).ConfigureAwait(true);
-                if (CheckWrite() != PasteFailure.None || showProof.Failure is PasteFailure.ClipboardChanged
-                    or PasteFailure.ForegroundChanged or PasteFailure.SessionCancelled or PasteFailure.TargetChanged) return;
+                if (sendRefusal == PasteFailure.None)
+                {
+                    var pressed = target with { FocusedField = showProof.Field, NativeFallbackAuthorized = showProof.Field is null };
+                    var released = await proof!.CaptureAsync(target, SelfProcessId, CheckRequest, cancellationToken).ConfigureAwait(true);
+                    sendRefusal = PasteTarget.MatchFieldProof(pressed, released);
+                }
+                if (AbortBeforeWrite(CheckWrite())) return;
+                if (CancelsPasteWrite(sendRefusal))
+                {
+                    AbortBeforeWrite(sendRefusal);
+                    return;
+                }
             }
+            if (sendRefusal != showProof.Failure) showProof = FocusedPasteResult.Refused(sendRefusal);
             if (showProof.Field is { } field) target = target with { FocusedField = field };
+            else if (showProof is { Failure: PasteFailure.None, Rejection: FocusedPasteRejection.FocusedElementUnavailable })
+                target = target with { NativeFallbackAuthorized = true };
             refusal = showProof.Failure;
             // The disposition describes what Main supplied, not which downstream guard failed.
             var proofDisposition = refusal != PasteFailure.None ? MainPasteTraceProofDisposition.InheritedRefusal
@@ -358,7 +486,7 @@ public partial class MainWindow
 
             await _pasteGate.WaitAsync(cancellationToken).ConfigureAwait(true);
             entered = true;
-            if (CheckWrite() != PasteFailure.None) return;
+            if (AbortBeforeWrite(CheckWrite())) return;
 
             AppLog.Write($"Paste request: automatic={automaticPaste}, plainText={plainTextOnly}, "
                 + $"pinned={IsPanelPinned}, session={generation}");
@@ -367,9 +495,9 @@ public partial class MainWindow
             // first, even for an intentional copy or an unverified paste target.
             requestCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             _activePasteCancellation = requestCancellation;
-            var outcome = await _pasteService.PasteMainAsync(
+            var (outcome, writtenSequence) = await _pasteService.PasteMainAsync(
                 item, target, automaticPaste, panel, SelfProcessId, plainTextOnly, requestCancellation.Token,
-                generation, IsRequestCurrent, CheckWrite, refusal,
+                generation, IsRequestCurrent, CheckWrite, () => sendRefusal,
                 entry =>
                 {
                     refusal = entry.Reason;
@@ -393,6 +521,10 @@ public partial class MainWindow
             AppLog.Write($"Paste result: {outcome}, session={generation}");
             if (IsRequestCurrent())
             {
+                if (showProofSelected && IsPanelPinned && outcome is PasteOutcome.CopiedOnly or PasteOutcome.Pasted
+                    && writtenSequence != 0 && _showFocus.Target == source.Target && _showFocus.TargetRevision == targetRevision
+                    && _showFocus.ClipboardSequence == source.ClipboardSequence)
+                    _showFocus = _showFocus with { ClipboardSequence = writtenSequence };
                 if (outcome != PasteOutcome.Cancelled) RequestPanelHide(PanelHideReason.Paste);
                 ReportPasteOutcome(outcome, automaticPaste, refusal);
             }
@@ -429,17 +561,6 @@ public partial class MainWindow
         }
     }
 
-    internal static string CopyOnlyMessageKey(PasteFailure reason) => reason switch
-    {
-        PasteFailure.FocusUnavailable or PasteFailure.FocusChanged => "Panel.CopiedOnly.Focus",
-        PasteFailure.FocusProbeUnavailable or PasteFailure.EnvironmentUnavailable => "Panel.CopiedOnly.FocusProbe",
-        PasteFailure.TargetChanged or PasteFailure.ForegroundChanged or PasteFailure.ForegroundDenied => "Panel.CopiedOnly.Window",
-        PasteFailure.PermissionDenied or PasteFailure.PermissionUnknown => "Panel.CopiedOnly.Permission",
-        PasteFailure.KeysTimeout => "Panel.CopiedOnly.Keys",
-        PasteFailure.SendFailed or PasteFailure.SendPartial => "Panel.CopiedOnly.Input",
-        _ => "Panel.CopiedOnlyMessage",
-    };
-
     private void ReportPasteOutcome(PasteOutcome outcome, bool automaticPaste, PasteFailure reason)
     {
         if (PasteFeedback is { } feedback)
@@ -447,20 +568,6 @@ public partial class MainWindow
             feedback(outcome, automaticPaste, reason);
             return;
         }
-        switch (outcome)
-        {
-            case PasteOutcome.CopyFailed:
-                FluentMessageWindow.Toast(L.Get("Panel.CopyFailedMessage"),
-                    SymbolRegular.Warning24, L.Get("Panel.CopyFailedTitle"), owner: this);
-                break;
-            case PasteOutcome.Cancelled:
-                FluentMessageWindow.Toast(L.Get("Panel.PasteCancelledMessage"),
-                    SymbolRegular.Warning24, L.Get("Panel.PasteCancelledTitle"), owner: this);
-                break;
-            case PasteOutcome.CopiedOnly when automaticPaste:
-                FluentMessageWindow.Toast(L.Get(CopyOnlyMessageKey(reason)),
-                    SymbolRegular.Info24, L.Get("Panel.CopiedTitle"), owner: this);
-                break;
-        }
+        FluentMessageWindow.ToastPasteOutcome(outcome, automaticPaste, reason, owner: this);
     }
 }

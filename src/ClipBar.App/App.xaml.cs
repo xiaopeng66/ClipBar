@@ -48,10 +48,11 @@ public partial class App : Application
     private TrayService _tray = null!;
     private StartupService _startup = null!;
     private readonly UpdateService _updates = new();
-    private Task<UpdateCheckResult>? _updateCheckTask;
+    private readonly UpdateCheckCoordinator _updateChecks = new();
     private bool _announcedUpdate;
     private MainWindow? _mainWindow;
     private SettingsWindow? _settingsWindow;
+    private readonly PanelOpenCoordinator _panelOpens = new();
     private readonly SettingsRevealCoordinator _settingsReveal = new();
 
     /// <summary>
@@ -80,17 +81,12 @@ public partial class App : Application
         // Data location must be settled before anything reads AppPaths (log, settings, DB):
         // --data-dir, then a portable.marker next to the exe, then %LOCALAPPDATA%\ClipBar.
         AppPaths.Initialize(ReadOption(e.Args, "--data-dir"), AppContext.BaseDirectory);
-        if (!AppPaths.IsDefaultLocation)
-        {
-            AppLog.Write("Data directory: " + AppPaths.DataDirectory);
-        }
-
         // Log a failed custom/portable location right away: the single-instance guard below may
         // exit this process before the deferred warning block runs, and the user would only see
         // the existing default instance wake up with no explanation (F-085).
-        if (AppPaths.InitializationWarning is { } pathWarning)
+        if (AppPaths.InitializationWarning is not null)
         {
-            AppLog.Write(pathWarning);
+            AppLog.WriteFallback("Requested data directory unavailable; using the default location");
         }
 
         // A second launch only wakes the running instance; --show / --compact are what make
@@ -121,6 +117,8 @@ public partial class App : Application
         try
         {
             AppPaths.EnsureCreated();
+            AppLog.MarkDataDirectoryReady();
+            if (!AppPaths.IsDefaultLocation) AppLog.Write("Using a custom data directory");
             _settingsStore = new JsonSettingsStore(AppPaths.SettingsPath);
             // Normalise on load, not just on save: an older settings.json carries values the
             // current build no longer emits (e.g. ImagePreview "Thumbnail"), and the panel would
@@ -168,7 +166,7 @@ public partial class App : Application
             _monitor = new ClipboardMonitor(_repository, () => _settings, OnClipCaptured,
                 retentionPolicy: () => Volatile.Read(ref _retentionPolicy));
             _pasteService = new PasteService(_monitor);
-            _startup = new StartupService();
+            _startup = new StartupService(profileAvailable: AppPaths.InitializationWarning is null);
 
             _mainWindow = new MainWindow(
                 _repository,
@@ -192,19 +190,7 @@ public partial class App : Application
 
             // G-02: a show signal can arrive while the repository init is still awaiting, before
             // the window exists; it used to vanish silently. Consume it now instead.
-            if (_pendingShow is { } pendingOrigin)
-            {
-                _pendingShow = null;
-                ShowPanel("deferred-signal", pendingOrigin);
-            }
-
-            if (_pendingCompact)
-            {
-                _pendingCompact = false;
-                var compactOrigin = _pendingCompactOrigin;
-                _pendingCompactOrigin = null;
-                ShowCompact("deferred-signal", compactOrigin);
-            }
+            _panelOpens.Ready();
 
             // Surface a settings file we could not read; saves remain blocked until a successful
             // reload so an in-memory fallback cannot overwrite the user's existing preferences.
@@ -219,7 +205,7 @@ public partial class App : Application
                     SettingsLoadWarningKind.LegacyPanelPinMigrated => L.Get("Startup.PinMigrationMessage"),
                     _ => warning.Details ?? L.Get("Common.UnknownError"),
                 };
-                AppLog.Write(text);
+                AppLog.Write($"Settings load warning: {warning.Kind}");
                 _tray.ShowBalloon(L.Get(warning.Kind == SettingsLoadWarningKind.LegacyPanelPinMigrated
                     ? "Startup.PinMigration" : "Startup.SettingsLoadFailed"), text);
             }
@@ -228,7 +214,6 @@ public partial class App : Application
             // tell the user instead of silently writing somewhere else.
             if (AppPaths.InitializationWarning is { } dataWarning)
             {
-                AppLog.Write(dataWarning);
                 _tray.ShowBalloon(L.Get("Startup.DataUnavailable"), dataWarning);
             }
 
@@ -237,22 +222,17 @@ public partial class App : Application
             RegisterConfiguredHotkey();
 
 
-            // Reconcile the stored flag with the registry (a cleanup tool can remove the Run
-            // entry), but only write when it actually differs: this used to rewrite
-            // settings.json on every launch, so an external edit or a read-only profile made
-            // startup either clobber or throw.
-            // The rename orphaned the old Run value; if the user wanted autostart, rewrite it
-            // under the new name with the current exe path instead of silently turning it off.
-            if (_settings.StartWithWindows && !_startup.IsEnabled)
+            if (_startup.ProfileAvailable)
             {
-                _startup.SetEnabled(true, StartupArguments);
-            }
-
-            var actualStartup = _startup.IsEnabled;
-            if (_settings.StartWithWindows != actualStartup)
-            {
-                _settings.StartWithWindows = actualStartup;
-                TrySaveSettings();
+                var actualStartup = _startup.Reconcile(_settings.StartWithWindows, StartupArguments);
+                if (_settingsPersistence.ReconcileStartup(_settings, actualStartup))
+                {
+                    TrySaveSettings();
+                }
+                else if (actualStartup is null)
+                {
+                    _tray.ShowBalloon(L.Get("Settings.StartWithWindows"), L.Get("Startup.EntryUnavailable"));
+                }
             }
 
             AppLog.Write("ClipBar started");
@@ -269,15 +249,16 @@ public partial class App : Application
             if (compactOnStart)
             {
                 _ = Dispatcher.BeginInvoke(
-                    new Action(() => ShowCompact("startup", compactStartupOrigin)),
+                    new Action(() => _panelOpens.TryStartup(current => _ = OpenCompactAsync("startup", compactStartupOrigin, current))),
                     DispatcherPriority.ApplicationIdle);
             }
 
-            if (showOnStart)
+            else if (showOnStart)
             {
                 // The panel must be visible before the first foreground hand-off, so wait for
                 // the window to finish layout instead of calling ShowPanel synchronously.
-                _ = Dispatcher.BeginInvoke(new Action(() => ShowPanel("startup")), DispatcherPriority.ApplicationIdle);
+                _ = Dispatcher.BeginInvoke(new Action(() => _panelOpens.TryStartup(current =>
+                    OpenPanel("startup", NativePasteEnvironment.SnapshotForeground(), current))), DispatcherPriority.ApplicationIdle);
             }
         }
         catch (Exception ex)
@@ -293,18 +274,25 @@ public partial class App : Application
     }
 
     /// <summary>Persists settings, logging (not crashing) when the file cannot be written.</summary>
-    private bool TrySaveSettings()
+    private bool TrySaveSettings() => TryWriteSettings(
+        () => _settingsPersistence.Persist(_settings, SaveMergedSettings,
+            () => _settingsWindow?.RefreshLanguageRestartNotice()),
+        exception =>
+        {
+            AppLog.Error("Save settings", exception);
+            _tray?.ShowBalloon(L.Get("Startup.SettingsSaveFailed"), L.Format("Startup.SettingsWriteFailed", exception.Message));
+        });
+
+    internal static bool TryWriteSettings(Action write, Action<Exception> report)
     {
         try
         {
-            _settingsPersistence.Persist(_settings, SaveMergedSettings,
-                () => _settingsWindow?.RefreshLanguageRestartNotice());
+            write();
             return true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
-            AppLog.Error("Save settings", ex);
-            _tray?.ShowBalloon(L.Get("Startup.SettingsSaveFailed"), L.Format("Startup.SettingsWriteFailed", ex.Message));
+            report(ex);
             return false;
         }
     }
@@ -313,7 +301,7 @@ public partial class App : Application
     {
         var policy = Volatile.Read(ref _retentionPolicy)
             ?? throw new InvalidOperationException("The retention policy has not been initialized.");
-        var baseline = _settingsPersistence.LastSavedSettings;
+        var baseline = _settingsPersistence.MergeBaseline;
         _settingsStore.SaveMerged(baseline, settings, policy.StoreIdentity, policy.ToMirrorPolicy);
     }
 
@@ -361,7 +349,7 @@ public partial class App : Application
             return;
         }
 
-        try
+        TryWriteSettings(() =>
         {
             _settingsPersistence.Persist(_settings, _settingsStore.Save,
                 () => _settingsWindow?.RefreshLanguageRestartNotice());
@@ -370,15 +358,11 @@ public partial class App : Application
             {
                 _settingsPersistence.Persist(_settings, settings =>
                 {
-                    var baseline = _settingsPersistence.LastSavedSettings;
+                    var baseline = _settingsPersistence.MergeBaseline;
                     _settingsStore.SaveMerged(baseline, settings, policy.StoreIdentity, () => mirror);
                 }, () => _settingsWindow?.RefreshLanguageRestartNotice());
             }
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
-        {
-            AppLog.Error("Initialize settings file", exception);
-        }
+        }, exception => AppLog.Error("Initialize settings file", exception));
     }
 
     private string? ValidateRetentionSettings(AppSettings candidate)
@@ -427,6 +411,7 @@ public partial class App : Application
 
     private Task ApplyOtherSettingsAsync(AppSettings candidate)
     {
+        SettingsSaveCoordinator.CopyPanelGeometry(_settings, candidate);
         var result = ApplySettings(candidate, persistSettings: static () => true);
         if (result.Exception is { } exception)
             AppLog.Error("Apply settings side effects", exception);
@@ -448,9 +433,10 @@ public partial class App : Application
             throw new InvalidDataException("The SQLite retention policy no longer matches the saved settings draft.");
         }
 
+        SettingsSaveCoordinator.CopyPanelGeometry(_settings, settings);
         _settingsPersistence.Persist(settings, persisted =>
         {
-            var baseline = _settingsPersistence.LastSavedSettings;
+            var baseline = _settingsPersistence.MergeBaseline;
             _settingsStore.SaveMerged(baseline, persisted, policy.StoreIdentity, policy.ToMirrorPolicy);
         }, () => _settingsWindow?.RefreshLanguageRestartNotice());
         return Task.CompletedTask;
@@ -469,35 +455,12 @@ public partial class App : Application
     /// tray command. Manual checks always report the outcome; the automatic check only speaks up
     /// when a newer release exists.
     /// </summary>
-    private async Task<UpdateCheckResult> CheckForUpdatesAsync(bool manual)
+    private Task CheckForUpdatesAsync(bool manual)
+        => _updateChecks.RequestAsync(manual, _updates.CheckAsync, ReportUpdateResult);
+
+    private void ReportUpdateResult(UpdateCheckResult result, bool manual)
     {
-        var task = _updateCheckTask;
-        if (task is null)
-        {
-            task = _updates.CheckAsync();
-            _updateCheckTask = task;
-        }
-
-        UpdateCheckResult result;
-        try
-        {
-            result = await task;
-        }
-        catch (Exception ex)
-        {
-            AppLog.Error("Check updates", ex);
-            result = new UpdateCheckResult(UpdateCheckStatus.Failed, L.Get("Common.Unknown"), Error: ex.Message);
-        }
-        finally
-        {
-            if (ReferenceEquals(_updateCheckTask, task))
-            {
-                _updateCheckTask = null;
-            }
-        }
-
-        AppLog.Write(
-            $"Update check: {result.Status} current={result.CurrentVersion} latest={result.LatestVersion ?? "-"} error={result.Error ?? "-"}");
+        AppLog.Write($"Update check: {result.Status} current={result.CurrentVersion}");
 
         switch (result.Status)
         {
@@ -545,7 +508,6 @@ public partial class App : Application
                 break;
         }
 
-        return result;
     }
 
     private void OpenUpdatePage(UpdateCheckResult result)
@@ -583,17 +545,7 @@ public partial class App : Application
             return;
         }
 
-        AppLog.Write("Hotkey register failed: " + error);
-        const string fallback = "Ctrl+Alt+V";
-        if (!string.Equals(_settings.Hotkey, fallback, StringComparison.OrdinalIgnoreCase)
-            && _hotkey.Register(fallback, out _))
-        {
-            _settings.Hotkey = fallback;
-            TrySaveSettings();
-            _tray?.ShowBalloon(L.Get("Hotkey.OccupiedHeading"), L.Format("Hotkey.Fallback", fallback));
-            return;
-        }
-
+        AppLog.Write("Hotkey registration failed");
         _tray?.ShowBalloon(L.Get("Hotkey.FailedHeading"), error + L.Get("Hotkey.TrayHint"));
     }
 
@@ -609,7 +561,7 @@ public partial class App : Application
         {
             _showListener = new ShowSignalListener(
                 _showEvent,
-                () => Dispatcher.BeginInvoke(new Action(() => ShowPanel("signal"))),
+                () => QueuePanelSignal(compact: false),
                 AppLog.Error);
         }
 
@@ -617,15 +569,20 @@ public partial class App : Application
         {
             _compactListener = new ShowSignalListener(
                 _compactEvent,
-                () =>
-                {
-                    // A named event transports intent only. Evidence is observed locally, not
-                    // supplied/authenticated by the process that signaled it.
-                    var origin = NativePasteEnvironment.SnapshotForeground();
-                    Dispatcher.BeginInvoke(new Action(() => ShowCompact("signal", origin)));
-                },
+                () => QueuePanelSignal(compact: true),
                 AppLog.Error);
         }
+    }
+
+    private void QueuePanelSignal(bool compact)
+    {
+        var version = _panelOpens.Reserve();
+        var origin = NativePasteEnvironment.SnapshotForeground();
+        Dispatcher.BeginInvoke(new Action(() => _panelOpens.Open(version, current =>
+        {
+            if (compact) _ = OpenCompactAsync("signal", origin, current);
+            else OpenPanel("signal", origin, current);
+        })));
     }
 
     /// <summary>
@@ -633,54 +590,60 @@ public partial class App : Application
     /// closed. Reached from <c>--compact</c> and the named event; the floating bar's
     /// hover-expand builds the same window directly in the coordinator.
     /// </summary>
-    private void ShowCompact(string reason, PasteWindowSnapshot? requestOrigin = null)
+    private async Task OpenCompactAsync(string reason, PasteWindowSnapshot origin, Func<bool> current)
     {
-        var origin = requestOrigin ?? NativePasteEnvironment.SnapshotForeground();
         _settingsReveal.Invalidate();
-        if (_repository is null || _pasteService is null)
-        {
-            _pendingCompact = true;
-            _pendingCompactOrigin = origin;
-            AppLog.Write($"Show compact ({reason}) deferred: services not ready");
-            return;
-        }
-
+        var panel = _mainWindow;
+        var generation = panel?.PanelSessionGeneration ?? 0;
         try
         {
+            CompactWindowLifetime.RetireBusy(ref _compactWindow);
+            if (!current()) return;
             var window = _compactWindow;
             if (window is null)
             {
                 window = new CompactPanelWindow(_repository, _pasteService, () => _settings);
+                if (!current()) { window.Close(); return; }
                 window.Closed += (_, _) => CompactWindowLifetime.ClearIfCurrent(ref _compactWindow, window);
                 _compactWindow = window;
             }
-            _ = window.ShowAtCursorAsync(origin, beforeReveal: () =>
+            panel?.CancelPendingPanelOperations();
+            if (!current()) return;
+            await window.ShowAtCursorAsync(origin, beforeReveal: () =>
             {
+                if (!current()) return;
                 _settingsWindow?.Hide();
-                _mainWindow?.Hide();
-            });
+                if (current()) panel?.HidePanel(generation);
+            }, isCurrentOpening: current).ConfigureAwait(true);
         }
         catch (Exception ex)
         {
-            AppLog.Error("Show compact", ex);
+            AppLog.Error($"Show compact ({reason})", ex);
+            if (!current()) return;
+            CloseStandaloneCompact();
+            if (current()) panel?.HidePanel(generation);
         }
     }
 
-    private PasteWindowSnapshot? _pendingShow;
-    private bool _pendingCompact;
-    private PasteWindowSnapshot? _pendingCompactOrigin;
+    private void CloseStandaloneCompact()
+    {
+        var window = _compactWindow;
+        _compactWindow = null;
+        window?.Close();
+    }
 
     /// <summary>Open-path tagged logging + deferred shows when the window is not ready yet (G-01/G-02).</summary>
     private void ShowPanel(string reason, PasteWindowSnapshot? requestOrigin = null)
     {
-        _settingsReveal.Invalidate();
+        var version = _panelOpens.Reserve();
         var origin = requestOrigin ?? NativePasteEnvironment.SnapshotForeground();
-        if (_mainWindow is not { } window || window.IsClosed)
-        {
-            _pendingShow = origin;
-            AppLog.Write($"Show panel ({reason}) deferred: window not ready");
-            return;
-        }
+        _panelOpens.Open(version, current => OpenPanel(reason, origin, current));
+    }
+
+    private void OpenPanel(string reason, PasteWindowSnapshot origin, Func<bool> current)
+    {
+        _settingsReveal.Invalidate();
+        if (!current() || _mainWindow is not { } window || window.IsClosed) return;
 
         if (_settingsWindow is { IsVisible: true } settings && settings.HasUnappliedEdits)
         {
@@ -690,7 +653,12 @@ public partial class App : Application
         }
         // The tray supplies its pre-close origin. Do not take a fresh target after hiding
         // settings or closing a tray menu; the panel proves this origin before revealing.
-        window.ShowPanel(reason, origin, beforeReveal: () => _settingsWindow?.Hide());
+        window.ShowPanel(reason, origin, beforeReveal: () =>
+        {
+            if (!current()) return;
+            CloseStandaloneCompact();
+            if (current()) _settingsWindow?.Hide();
+        }, isCurrentOpening: current);
     }
 
     /// <summary>Starts the native floating bar once the panel window (and its HWND) exists.</summary>
@@ -792,6 +760,7 @@ public partial class App : Application
     {
         Dispatcher.BeginInvoke(new Action(() =>
         {
+            if (_monitor is not { IsDisposed: false }) return;
             _settingsWindow?.RefreshHistoryCountInBackground();
             // Refresh even while the panel is hidden: the cache must be warm so the next open
             // shows the captured clip immediately instead of catching up on screen.
@@ -804,11 +773,16 @@ public partial class App : Application
         }));
     }
 
-    private void ShowSettings()
+    private void ShowSettings() => _panelOpens.Open(OpenSettings);
+
+    private void OpenSettings(Func<bool> current)
     {
+        CloseStandaloneCompact();
+        if (!current()) return;
         var panel = _mainWindow;
         var generation = panel?.PanelSessionGeneration ?? 0;
         panel?.CancelPendingPanelOperations();
+        if (!current()) return;
         _settingsWindow?.RefreshLanguageRestartNotice();
         if (_settingsWindow is { IsVisible: true })
         {
@@ -848,6 +822,8 @@ public partial class App : Application
             manageFavorites: () => _mainWindow?.OpenCollectionManager(_settingsWindow),
             persistedLanguage: () => _settingsPersistence.LastSavedLanguage,
             readHistoryCounts: token => _repository.GetRetentionCountsAsync(token));
+        if (_pendingRetentionSettingsSave is { } pending) created.RestorePendingSave(pending.Settings);
+        if (!_startup.ProfileAvailable) created.DisableStartupDuringFallback();
 
         // Only the current window may clear the field: a hidden predecessor closed here used to
         // null out the reference to its replacement (G-11).
@@ -874,25 +850,40 @@ public partial class App : Application
         created.Show();
     }
 
-    private async Task<(bool Success, string Message)> SaveSettingsAsync(AppSettings candidate)
+    internal static (RetentionSettingsSaveRequestV1? Request, string Error) PrepareSettingsSave(
+        AppSettings candidate, bool currentStartupEnabled, StartupService startup, string? startupArguments,
+        RetentionSettingsSaveRequestV1? pending, Func<RetentionSettingsSaveRequestV1, bool> tryReviseOtherSettings)
     {
         candidate.Normalize();
-        RetentionSettingsSaveRequestV1 request;
-        if (_pendingRetentionSettingsSave is { } pending)
+        if (pending is not null)
         {
-            if (!pending.Settings.ContentEquals(candidate))
-                return (false, L.Get("Settings.RetentionDraftConflict"));
-            request = pending;
-        }
-        else
-        {
-            request = new RetentionSettingsSaveRequestV1(
-                new RetentionOperationIdV1(Guid.NewGuid()),
-                candidate.Clone(),
-                RetentionDraftV1.Create(candidate.UnlimitedHistory, candidate.MaxItems));
-            _pendingRetentionSettingsSave = request;
+            var original = pending.Settings.Clone();
+            SettingsSaveCoordinator.CopyPanelGeometry(candidate, original);
+            if (original.ContentEquals(candidate)) return (pending, string.Empty);
         }
 
+        if (candidate.StartWithWindows != currentStartupEnabled)
+        {
+            if (!startup.ProfileAvailable) return (null, L.Get("Startup.ProfileUnavailable"));
+            if (candidate.StartWithWindows && !startup.CanEnable(startupArguments))
+                return (null, L.Get("Startup.EntryUnavailable"));
+        }
+
+        var request = new RetentionSettingsSaveRequestV1(
+            pending?.OperationId ?? new RetentionOperationIdV1(Guid.NewGuid()),
+            candidate.Clone(),
+            RetentionDraftV1.Create(candidate.UnlimitedHistory, candidate.MaxItems));
+        if (pending is not null && (pending.Retention != request.Retention || !tryReviseOtherSettings(request)))
+            return (null, L.Get("Settings.RetentionDraftConflict"));
+        return (request, string.Empty);
+    }
+
+    private async Task<(bool Success, string Message)> SaveSettingsAsync(AppSettings candidate)
+    {
+        var (request, error) = PrepareSettingsSave(candidate, _settings.StartWithWindows, _startup, StartupArguments,
+            _pendingRetentionSettingsSave, _retentionSettingsSaver.TryReviseOtherSettings);
+        if (request is null) return (false, error);
+        _pendingRetentionSettingsSave = request;
         var result = await _retentionSettingsSaver.SaveAsync(request);
         if (result.Status == RetentionSaveStatusV1.Succeeded)
         {
@@ -914,7 +905,9 @@ public partial class App : Application
         if (result.Status == RetentionSaveStatusV1.DraftConflict)
             return (false, L.Get("Settings.RetentionDraftConflict"));
 
-        return (false, L.Format("Settings.RetentionPartialFailure", result.Error ?? L.Get("Common.UnknownError")));
+        var failureKey = result.CanReviseOtherSettings
+            ? "Settings.RetentionApplyFailed" : "Settings.RetentionPartialFailure";
+        return (false, L.Format(failureKey, result.Error ?? L.Get("Common.UnknownError")));
     }
 
     private SettingsSaveResult ApplySettings(AppSettings candidate, Func<bool> persistSettings)
@@ -979,9 +972,9 @@ public partial class App : Application
     /// Arguments the autostart Run entry must carry: a <c>--data-dir</c> profile has to
     /// relaunch against the same profile, not the default store (U-01).
     /// </summary>
-    private static string? StartupArguments => AppPaths.IsDefaultLocation
-        ? null
-        : StartupService.BuildDataDirectoryArguments(AppPaths.DataDirectory);
+    private static string? StartupArguments => AppPaths.StartupDataDirectory is { } requested
+        ? StartupService.BuildDataDirectoryArguments(requested)
+        : null;
 
     private async void ClearAllHistory()
     {
@@ -1061,6 +1054,10 @@ public partial class App : Application
 
     private void ExitApp()
     {
+        _updateChecks.Stop();
+        _panelOpens.Stop();
+        _settingsReveal.Invalidate();
+        CloseStandaloneCompact();
         _mainWindow?.PrepareForExit();
         _mainWindow?.Close();
         _tray?.Dispose();
@@ -1083,6 +1080,8 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _updateChecks.Stop();
+        _panelOpens.Stop();
         _settingsReveal.Invalidate();
         _tray?.Dispose();
         _monitor?.Dispose();

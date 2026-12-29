@@ -23,7 +23,7 @@ internal static class HoverPreviewPlacement
     internal const double FramePadding = 6;
     internal const double PointerGap = 12;
     internal const double MinimumContentWidth = 148;
-    internal const double MinimumContentHeight = 84;
+    internal const double MinimumContentHeight = 44;
 
     internal static HoverPreviewLayout? Calculate(Rect work, Point pointer, double scale, Size desiredContent)
         => Calculate(work, pointer, scale, _ => desiredContent);

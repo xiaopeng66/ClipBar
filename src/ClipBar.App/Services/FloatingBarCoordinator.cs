@@ -40,10 +40,9 @@ public sealed class FloatingBarCoordinator : IDisposable
     private readonly Action<ScreenPoint, IntPtr, bool> _showSelectionBar;
     private readonly Action<FloatingActionBarWindow, ScreenPoint> _showBar;
     private readonly TextTargetGate _textGate = new();
-    private readonly bool _selfElevated = Elevation.IsSelfElevated();
 
     private RawMouseInputService? _rawInput;
-    private FloatingGestureStateMachine _machine = new(600, 15);
+    private readonly FloatingGestureStateMachine _machine = new(600, 15);
     private FloatingActionBarWindow? _bar;
     private IFloatingCompactListPresentation? _list;
 
@@ -324,7 +323,11 @@ public sealed class FloatingBarCoordinator : IDisposable
     public void ApplySettings()
     {
         var settings = _settings();
-        _machine = new FloatingGestureStateMachine(settings.HoldDurationMs, settings.DragThresholdPx);
+        _machine.SetThresholds(settings.HoldDurationMs, settings.DragThresholdPx);
+        _gestureTimer.Stop();
+        if (!_machine.IsActive || _machine.IsHoldFired && _bar is not null) return;
+        _machine.Reset();
+        if (_bar is null) CloseBar();
     }
 
     private void OnLeftButtonDown(ScreenPoint? eventPoint)
@@ -370,17 +373,16 @@ public sealed class FloatingBarCoordinator : IDisposable
         _pressGateResolved = false;
         _pressAtMs = _clock.ElapsedMilliseconds;
         _prepareKicked = false;
-        _machine.Down(point.X, point.Y, _clock.ElapsedMilliseconds);
-
-        // The timer advances the deadline; queued input supplies movement and ends the press.
-        _gestureTimer.Start();
 
         if (cursor == CursorShapeKind.KnownNonText)
         {
             _pressGateResolved = true;
-            _machine.Reset();
             return;
         }
+
+        _machine.Down(point.X, point.Y, _clock.ElapsedMilliseconds);
+        // The timer advances the deadline; queued input supplies movement and ends the press.
+        _gestureTimer.Start();
 
         var x = point.X;
         var y = point.Y;
@@ -389,13 +391,14 @@ public sealed class FloatingBarCoordinator : IDisposable
     }
 
     private async Task<PasteOriginEvidence> CaptureGestureOriginAsync(int epoch, IntPtr target,
-        bool ownTextInput, Task textGate, CancellationToken token)
+        bool ownTextInput, Task<bool> textGate, CancellationToken token)
     {
         bool Current() => !token.IsCancellationRequested && IsCurrentGesture(epoch, target, ownTextInput);
         // Raw input only supplied the locally observed root. Native field observations and the
         // bounded virtual worker start outside WndProc, never during an input callback/prewarm.
         await Dispatcher.Yield(DispatcherPriority.Input);
-        if (!Current()) return PasteOriginEvidence.Refused(PasteFailure.SessionCancelled, Current);
+        if (!Current() || (textGate.IsCompletedSuccessfully && !textGate.Result))
+            return PasteOriginEvidence.Refused(PasteFailure.SessionCancelled, Current);
         if (ownTextInput) return PasteOriginEvidence.Refused(PasteFailure.NoTarget, Current);
         uint sequence = 0;
         try
@@ -403,14 +406,14 @@ public sealed class FloatingBarCoordinator : IDisposable
             sequence = _pasteService.ClipboardSequence;
             var origin = _pasteService.SnapshotForeground();
             if (origin.Window != target) return PasteOriginEvidence.Refused(PasteFailure.ForegroundChanged, Current, sequence);
-            if (!PasteTarget.HasVerifiedFocus(PasteTarget.Capture(origin, (uint)Environment.ProcessId)))
+            if (PasteTarget.ShouldProbeFocusedField(PasteTarget.Capture(origin, (uint)Environment.ProcessId)))
             {
                 // The point gate and proof share one bounded provider slot. Do not race our own
                 // gate/selection worker or recapture a different field later when expanding.
-                await textGate.WaitAsync(token).ConfigureAwait(true);
-                if (!Current()) return PasteOriginEvidence.Refused(PasteFailure.SessionCancelled, Current, sequence);
+                var accepted = await textGate.WaitAsync(token).ConfigureAwait(true);
+                if (!Current() || !accepted) return PasteOriginEvidence.Refused(PasteFailure.SessionCancelled, Current, sequence);
             }
-            return await _pasteService.CaptureOriginAsync(origin, Current, token, sequence).ConfigureAwait(true);
+            return await _pasteService.CaptureGestureOriginAsync(origin, Current, token, sequence).ConfigureAwait(true);
         }
         catch (OperationCanceledException) { return PasteOriginEvidence.Refused(PasteFailure.SessionCancelled, Current, sequence); }
         catch { return PasteOriginEvidence.Refused(PasteFailure.EnvironmentUnavailable, Current, sequence); }
@@ -426,7 +429,7 @@ public sealed class FloatingBarCoordinator : IDisposable
     /// other app goes through the gate. A result that arrives after the press ended or after a
     /// newer press began is discarded.
     /// </summary>
-    private async Task ResolveTextTargetAsync(CursorShapeKind cursor, int x, int y, int epoch, bool ownTextInput)
+    private async Task<bool> ResolveTextTargetAsync(CursorShapeKind cursor, int x, int y, int epoch, bool ownTextInput)
     {
         bool isTextTarget;
         if (ownTextInput)
@@ -450,7 +453,7 @@ public sealed class FloatingBarCoordinator : IDisposable
         if (_disposed || epoch != _pressEpoch)
         {
             // A new press superseded this one; its own check owns the verdict.
-            return;
+            return false;
         }
 
         _pressIsTextTarget = isTextTarget;
@@ -458,8 +461,10 @@ public sealed class FloatingBarCoordinator : IDisposable
         if (!isTextTarget)
         {
             // Drop the in-flight gesture now: no hold timer, no drag probe.
+            _gestureTimer.Stop();
             _machine.Reset();
         }
+        return isTextTarget;
     }
 
     /// <summary>
@@ -518,6 +523,7 @@ public sealed class FloatingBarCoordinator : IDisposable
 
     private void CancelHoldPreparation()
     {
+        _gestureTimer.Stop();
         var bar = _bar;
         var lists = DetachList(keepPrepared: false);
         CancelAndDispose(DetachWarmUp());
@@ -567,32 +573,32 @@ public sealed class FloatingBarCoordinator : IDisposable
     private void AdvanceGestureTick(Func<ScreenPoint?> readPendingHoldPoint)
     {
         if (_disposed) return;
-        var machine = _machine;
         var epoch = _pressEpoch;
         var target = _target;
         var ownTextInput = _targetIsOwnTextInput;
 
         // Input priority waits behind pending native input in WPF. A live observation may
         // veto a not-yet-fired hold (e.g. a cursor warp), but is never a held/drag sample.
-        if (machine.CanHold)
+        if (_machine.CanHold)
         {
             // Skip this tick without canceling the press; a later valid observation can fire it.
             if (readPendingHoldPoint() is not { } current) return;
-            if (machine.VetoPendingHoldAt(current.X, current.Y)) CancelHoldPreparation();
+            if (_machine.VetoPendingHoldAt(current.X, current.Y)) CancelHoldPreparation();
         }
         if (!IsCurrentGesture(epoch, target, ownTextInput) || !_pressGateResolved || !_pressIsTextTarget) return;
 
         // Start building the list before the hold deadline, off the show/hover path.
-        if (!_prepareKicked && (machine.CanHold || _bar is not null)
+        if (!_prepareKicked && (_machine.CanHold || _bar is not null)
             && _clock.ElapsedMilliseconds - _pressAtMs >= PrepareLeadMs)
         {
             _prepareKicked = true;
             _ = PrepareListAsync(epoch, target, ownTextInput);
         }
 
-        if (IsCurrentGesture(epoch, target, ownTextInput) && ReferenceEquals(machine, _machine)
-            && machine.Tick(_clock.ElapsedMilliseconds, out var anchor) == GestureAction.ShowBarFromHold)
+        if (IsCurrentGesture(epoch, target, ownTextInput)
+            && _machine.Tick(_clock.ElapsedMilliseconds, out var anchor) == GestureAction.ShowBarFromHold)
         {
+            _gestureTimer.Stop();
             ShowBar(anchor, fromHold: true);
         }
     }
@@ -605,8 +611,13 @@ public sealed class FloatingBarCoordinator : IDisposable
         try
         {
             // Finish the gesture's proof before starting another bounded UIA operation.
-            if (_gestureOrigin is { } origin)
-                await origin.WaitAsync(cancellationToken).ConfigureAwait(true);
+            if (!ownTextInput)
+            {
+                if (_gestureOrigin is not { } origin) return;
+                var evidence = await origin.WaitAsync(cancellationToken).ConfigureAwait(true);
+                if (evidence.Failure != PasteFailure.None || evidence.Target.Window != target
+                    || !evidence.IsCurrent() || !_pasteService.CanProbeForeground(target)) return;
+            }
             if (!IsCurrentGesture(epoch, target, ownTextInput) || cancellationToken.IsCancellationRequested) return;
             result = await _selectionProbe(target, cancellationToken).ConfigureAwait(true);
         }
@@ -625,11 +636,6 @@ public sealed class FloatingBarCoordinator : IDisposable
             return;
         }
 
-        // Focus is re-verified where it matters: the clipboard fallback checks the foreground
-        // before pressing Ctrl+C and again before accepting the copy, and the paste handoff
-        // re-checks the frozen target's identity, foreground and clipboard generation before any
-        // keystroke. Gating the bar itself on the live foreground here would also suppress a
-        // legitimate result whenever the user glances at another window mid-probe.
         _showSelectionBar(new ScreenPoint(x, y), target, ownTextInput);
     }
 
@@ -645,9 +651,8 @@ public sealed class FloatingBarCoordinator : IDisposable
     private void ShowBar(ScreenPoint point, bool fromHold, IntPtr target, bool ownTextInput)
     {
         var epoch = _pressEpoch;
-        var machine = _machine;
         bool MayPublish() => IsCurrentGesture(epoch, target, ownTextInput)
-            && (!fromHold || (ReferenceEquals(machine, _machine) && machine.IsHoldFired));
+            && (!fromHold || _machine.IsHoldFired);
 
         // Own search-box gestures insert directly, so only other targets need the paste gate.
         if (_disposed || (!ownTextInput && !IsUsableTarget(target)) || !MayPublish()) return;
@@ -877,7 +882,6 @@ public sealed class FloatingBarCoordinator : IDisposable
         {
             // A second click also cancels an expand that is still waiting for the shared rows.
             CloseList();
-            bar.IsExpanded = false;
             return;
         }
 
@@ -910,8 +914,7 @@ public sealed class FloatingBarCoordinator : IDisposable
     /// <summary>Freeze the query key before awaiting; startup and gestures use the same scheduler.</summary>
     private Task<IReadOnlyList<ClipItem>> PrefetchRowsAsync(CancellationToken cancellationToken)
     {
-        const int historyQueryLimit = 5000;
-        return _prefetchScheduler.SubscribeAsync(historyQueryLimit, cancellationToken);
+        return _prefetchScheduler.SubscribeAsync(CompactPanelWindow.MaxRowsCeiling, cancellationToken);
     }
 
     private Task<IReadOnlyList<ClipItem>> GetGestureRowsAsync(int epoch, IntPtr target, bool ownTextInput,
@@ -941,6 +944,7 @@ public sealed class FloatingBarCoordinator : IDisposable
                 .WaitAsync(cancellationToken).ConfigureAwait(true);
             if (list is null || !IsCurrentExpand()) return;
             if (ReferenceEquals(_preparedList, list)) _preparedList = null;
+            else if (!ReferenceEquals(_list, list)) return;
             _list = list;
             bool CurrentPair() => IsCurrentGesture(epoch, target, ownTextInput)
                 && ReferenceEquals(_bar, bar) && ReferenceEquals(_list, list);
@@ -1064,8 +1068,7 @@ public sealed class FloatingBarCoordinator : IDisposable
             {
                 var token = work.Cancellation.Token;
                 token.ThrowIfCancellationRequested();
-                var rows = await repository.QueryAsync(ClipFilter.All, search: null,
-                    limit: work.Limit, cancellationToken: token).ConfigureAwait(false);
+                var rows = await CompactPanelWindow.LoadRowsAsync(repository, work.Limit, token).ConfigureAwait(false);
                 work.Result.TrySetResult(rows);
             }
             catch (OperationCanceledException) { work.Result.TrySetCanceled(); }
@@ -1214,6 +1217,12 @@ public sealed class FloatingBarCoordinator : IDisposable
             return;
         }
 
+        if (_list?.NativeWindow is CompactPanelWindow { IsPasting: true })
+        {
+            _pointerLeftAtMs = 0;
+            return;
+        }
+
         var overBar = _bar?.IsPointerOver == true;
         var overList = _list?.IsPointerOver == true;
         if (overBar || overList)
@@ -1263,13 +1272,8 @@ public sealed class FloatingBarCoordinator : IDisposable
             return false;
         }
 
-        NativeMethods.GetWindowThreadProcessId(hwnd, out var processId);
-        if (processId == Environment.ProcessId)
-        {
-            return false;
-        }
-
-        if (!_selfElevated && Elevation.IsWindowElevated(hwnd))
+        if (NativeMethods.GetWindowThreadProcessId(hwnd, out var processId) == 0
+            || processId == 0 || processId == Environment.ProcessId || !_pasteService.CanProbeForeground(hwnd))
         {
             return false;
         }

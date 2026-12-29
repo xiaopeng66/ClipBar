@@ -27,7 +27,7 @@ public sealed partial class SqliteClipRepository
     public async Task<ClipRestoreResult> RestoreAsync(ClipItem snapshot, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
-        var copy = ClipSnapshot.Copy(snapshot); // Never mutate caller-owned undo state or its file list.
+        var copy = snapshot.Clone();
         copy.ImagePath = NormalizeImagePath(copy.ImagePath);
         await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
@@ -59,36 +59,21 @@ public sealed partial class SqliteClipRepository
         {
             if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) resident = ReadItem(reader);
         }
-        if (resident is not null)
-        {
-            if (copy.Kind is not (ClipKind.Text or ClipKind.Files))
-            {
-                return new(ClipRestoreStatus.AlreadyExists, resident);
-            }
+        if (resident is not null && (copy.Kind is not (ClipKind.Text or ClipKind.Files)
+            || ClipHash.HasSameContent(resident, copy)))
+            return new(ClipRestoreStatus.AlreadyExists, resident);
 
-            if (ClipHash.HasSameContent(resident, copy))
-            {
-                return new(ClipRestoreStatus.AlreadyExists, resident);
-            }
-
-            // Different structured content under the same legacy key: restore under the canonical
-            // hash instead. Equal canonical hashes with different content would be a real digest
-            // collision, and refusing is safer than discarding the undo payload.
-            var canonicalHash = ClipHash.Compute(copy);
-            if (string.Equals(canonicalHash, resident.Hash, StringComparison.Ordinal))
-            {
-                return new(ClipRestoreStatus.IdConflict, resident);
-            }
-
-            copy.Hash = canonicalHash;
-        }
         if (copy.Kind is ClipKind.Text or ClipKind.Files)
         {
             // A deleted legacy-hash row may have been recaptured under the canonical identity
             // with a new ID. Prefer that resident without replaying the undo metadata, but a
             // matching key alone is not proof of equal content in an imported/damaged database.
             var canonicalHash = ClipHash.Compute(copy);
-            if (!string.Equals(canonicalHash, copy.Hash, StringComparison.Ordinal))
+            if (string.Equals(canonicalHash, copy.Hash, StringComparison.Ordinal))
+            {
+                if (resident is not null) return new(ClipRestoreStatus.IdConflict, resident);
+            }
+            else
             {
                 command.CommandText = $"SELECT {ClipColumns} FROM clips WHERE hash=$canonicalHash LIMIT 1;";
                 command.Parameters.AddWithValue("$canonicalHash", canonicalHash);
@@ -98,7 +83,9 @@ public sealed partial class SqliteClipRepository
                     var canonicalResident = ReadItem(reader);
                     if (ClipHash.HasSameContent(canonicalResident, copy))
                         return new(ClipRestoreStatus.AlreadyExists, canonicalResident);
+                    if (resident is not null) return new(ClipRestoreStatus.IdConflict, canonicalResident);
                 }
+                if (resident is not null) copy.Hash = canonicalHash;
             }
         }
         if (copy.CollectionId is not null)

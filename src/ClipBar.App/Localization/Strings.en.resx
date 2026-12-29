@@ -117,6 +117,12 @@
   <data name="Settings.StartWithWindows" xml:space="preserve">
     <value>Start with Windows</value>
   </data>
+  <data name="Startup.ProfileUnavailable" xml:space="preserve">
+    <value>The requested data folder is unavailable. While using the default folder, ClipBar keeps the saved preference without checking or changing Windows startup.</value>
+  </data>
+  <data name="Startup.EntryUnavailable" xml:space="preserve">
+    <value>Could not confirm Windows startup for this profile. Check permissions or whether another copy or profile already uses the entry.</value>
+  </data>
   <data name="Settings.AutoCheckUpdates" xml:space="preserve">
     <value>Check for updates at startup</value>
   </data>
@@ -245,6 +251,15 @@
   </data>
   <data name="Settings.RetentionDraftConflict" xml:space="preserve">
     <value>A retention operation still needs recovery. Retry with its original settings draft first.</value>
+  </data>
+  <data name="Settings.SaveInProgress" xml:space="preserve">
+    <value>Settings are being saved. Wait for the save to finish before closing this window.</value>
+  </data>
+  <data name="Settings.RetentionResumeDraft" xml:space="preserve">
+    <value>The previous save did not finish. Review the restored draft and apply it again to resume the original operation.</value>
+  </data>
+  <data name="Settings.RetentionApplyFailed" xml:space="preserve">
+    <value>The retention policy was committed. Keep the history limit unchanged, correct the other settings and apply again. History cleanup will not run again. Details: {0}</value>
   </data>
   <data name="Settings.RetentionPartialFailure" xml:space="preserve">
     <value>The retention policy was committed, but another settings step did not finish. Keep this draft unchanged and apply it again to continue recovery. Current details are {0}.</value>
@@ -380,6 +395,9 @@
   </data>
   <data name="Compact.CopyHint" xml:space="preserve">
     <value>Copy something to get started</value>
+  </data>
+  <data name="Compact.SearchInsertionUnavailable" xml:space="preserve">
+    <value>This clip could not be inserted into search. Make sure the search box is still open, then choose a clip with a non-empty first line or file path.</value>
   </data>
   <data name="Compact.KeyboardHint" xml:space="preserve">
     <value>{0} clips · ↑/↓ select · Enter paste · Esc close</value>
@@ -703,13 +721,16 @@ Open the update link?</value>
     <value>{0}, truncated during capture</value>
   </data>
   <data name="History.Truncation.Text" xml:space="preserve">
-    <value>This clip was once truncated during capture because its text exceeded the save limit. Pasting uses only the saved text, not the omitted part.</value>
+    <value>This clip's plain text was once truncated during capture because it exceeded the save limit. Pasting as plain text uses only the saved portion. Rich text is still available if the HTML is complete.</value>
   </data>
   <data name="History.Truncation.Html" xml:space="preserve">
-    <value>This clip's HTML was once truncated during capture because it exceeded the save limit. Formatted paste uses only the saved rich text; this does not mean its plain text was also truncated.</value>
+    <value>This clip's HTML was once truncated during capture because it exceeded the save limit. Copying and pasting use only the saved plain text. This does not mean the plain text was also truncated.</value>
   </data>
   <data name="History.Truncation.Both" xml:space="preserve">
-    <value>This clip's text and HTML were once truncated during capture because they exceeded the save limits. Pasting uses only the saved content, not the omitted parts.</value>
+    <value>This clip's plain text and HTML were once truncated during capture because they exceeded the save limits. Copying and pasting use only the saved plain text, not the omitted parts.</value>
+  </data>
+  <data name="History.Truncation.Files" xml:space="preserve">
+    <value>Only part of this file list was saved during a previous capture. Pasting includes only the saved paths, not the omitted files.</value>
   </data>
   <data name="Panel.CopyFailedTitle" xml:space="preserve">
     <value>Copy failed</value>
@@ -722,6 +743,9 @@ Open the update link?</value>
   </data>
   <data name="Panel.PasteCancelledMessage" xml:space="preserve">
     <value>The clipboard, target window, or panel session changed before pasting. Automatic paste was cancelled.</value>
+  </data>
+  <data name="Panel.PasteCancelledKeys" xml:space="preserve">
+    <value>A key or mouse button was pressed before the paste shortcut could be sent. Automatic paste was cancelled.</value>
   </data>
   <data name="Panel.CopiedTitle" xml:space="preserve">
     <value>Copied</value>

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Threading;
@@ -11,6 +12,7 @@ public partial class MainWindow
 {
     private PanelSessionState _panelSession = new();
     private long _panelShowRequestVersion;
+    private Func<bool>? _panelOpeningCurrent;
     private bool _panelNoActivate;
     private readonly PasteTargetTracker _pasteTargets = new(SelfProcessId);
     internal Func<IntPtr, PasteWindowSnapshot> ReadPasteActivationWindow { get; init; } = NativePasteEnvironment.SnapshotWindow;
@@ -19,13 +21,33 @@ public partial class MainWindow
         Interval = TimeSpan.FromMilliseconds(100),
     };
     private OutsideClickHook? _outsideClickHook;
-    private long _outsideClickHookGeneration;
     private bool _showCompleted;
     private readonly PanelShowTransitionState _showTransition = new();
     private bool _showTransitionActive => _showTransition.IsActive;
     private int _foreignFocusTicks;
     private readonly System.Diagnostics.Stopwatch _showStopwatch = new();
     private string _lastShowReason = "unknown";
+
+    static MainWindow()
+    {
+        RuntimeHelpers.RunClassConstructor(typeof(Window).TypeHandle);
+        var coerceWindowVisibility = VisibilityProperty.GetMetadata(typeof(Window)).CoerceValueCallback;
+        VisibilityProperty.OverrideMetadata(typeof(MainWindow), new FrameworkPropertyMetadata
+        {
+            CoerceValueCallback = (owner, value) =>
+            {
+                var visibility = coerceWindowVisibility is null ? value : coerceWindowVisibility(owner, value);
+                var window = (MainWindow)owner;
+                if (visibility is Visibility.Hidden && !window.IsVisible
+                    && window._panelSession is { IsOpen: true, HasCompletedShow: false })
+                {
+                    window.HidePanel();
+                }
+
+                return visibility;
+            },
+        });
+    }
 
     /// <summary>Per-show state, independent of clip pinning and of the saved opening preference.</summary>
     public bool IsPanelPinned => _panelSession.IsPinned;
@@ -97,12 +119,12 @@ public partial class MainWindow
         => !_isClosed && !_allowClose && _panelSession.MayAffectVisibleSession(generation)
            && !_panelSession.CancellationToken.IsCancellationRequested;
 
-    private long BeginPanelSession(PasteWindowSnapshot requestOrigin)
+    private long? BeginPanelSession(PasteWindowSnapshot requestOrigin)
     {
         // An explicit re-show can keep the session and pin, but ends older paste/dismiss intent.
         FlushMainPasteTrace();
-        _panelShowRequestVersion++;
-        _mainPasteTrace.BeginShow(_panelShowRequestVersion);
+        var showRequest = ++_panelShowRequestVersion;
+        _mainPasteTrace.BeginShow(showRequest);
         _showFocus = default;
         // An unclaimed native press still needs to be rejected by its old show request.
         _pinnedRowPress = null;
@@ -118,18 +140,13 @@ public partial class MainWindow
         // visible settings transition renews its token/generation while preserving the live pin.
         var pinnedByDefault = !wasOpen && _settings().OpenPanelPinnedByDefault;
         var generation = _panelSession.Open(pinnedByDefault);
+        bool Current() => showRequest == _panelShowRequestVersion && IsCurrentPanelSession(generation);
         SetPanelNoActivate(false);
+        if (!Current()) return null;
         if (!wasOpen || generation != previousGeneration)
         {
             SyncOwnedFrame();
             _pasteTargets.StartSession(generation, requestOrigin);
-            if (_openMenu is { IsClosingOrClosed: false } menu)
-            {
-                menu.CloseWithoutOwnerActivation();
-            }
-
-            _menuAnchorItem?.IsMenuAnchor = false;
-            _menuAnchorItem = null;
             SyncPanelPinToggle();
         }
         else
@@ -140,9 +157,13 @@ public partial class MainWindow
 
         _panelSession.BeginShowRequest(generation);
         _showCompleted = false;
+        ClosePanelMenuWithoutActivation();
+        if (!Current()) return null;
         _foreignFocusTicks = 0;
+        if (_outsideClickHook is not null) InstallPanelOutsideClickHook();
         // The live session can survive a re-show. Its older clipboard retry must not.
         _activePasteCancellation?.Cancel();
+        if (!Current()) return null;
         TraceMainPaste(new()
         {
             Stage = MainPasteTraceStage.ShowStarted, Reason = MainPasteTraceReason.Observed,
@@ -152,26 +173,29 @@ public partial class MainWindow
             RevisionAfter = _pasteTargets.Revision, Source = MainPasteTraceSource.ShowOrigin,
             Pinned = IsPanelPinned,
         });
-        return generation;
+        return Current() ? generation : null;
     }
 
     public void ShowPanel(string reason = "unknown") => ShowPanel(reason, NativePasteEnvironment.SnapshotForeground());
 
-    internal void ShowPanel(string reason, PasteWindowSnapshot requestOrigin, Action? beforeReveal = null)
+    internal void ShowPanel(string reason, PasteWindowSnapshot requestOrigin, Action? beforeReveal = null,
+        Func<bool>? isCurrentOpening = null)
     {
-        if (_isClosed || _allowClose)
+        if (_isClosed || _allowClose || isCurrentOpening?.Invoke() == false)
         {
             return;
         }
 
         _showStopwatch.Restart();
         _lastShowReason = reason;
-        var generation = BeginPanelSession(requestOrigin);
+        _panelOpeningCurrent = isCurrentOpening;
+        if (BeginPanelSession(requestOrigin) is not { } generation) return;
         _ = ShowPanelCore(reason, generation, _panelShowRequestVersion, requestOrigin, beforeReveal);
     }
 
     private bool IsCurrentPanelShow(long generation, long showRequest)
-        => IsCurrentPanelSession(generation) && showRequest == _panelShowRequestVersion;
+        => IsCurrentPanelSession(generation) && showRequest == _panelShowRequestVersion
+            && _panelOpeningCurrent?.Invoke() != false;
 
     private async Task ShowPanelCore(string reason, long generation, long showRequest,
         PasteWindowSnapshot origin, Action? beforeReveal)
@@ -278,8 +302,11 @@ public partial class MainWindow
         }
 
         ForceForeground();
+        if (!IsCurrentPanelShow(generation, showRequest) || !IsVisible) return;
         SearchBox.Focus();
+        if (!IsCurrentPanelShow(generation, showRequest) || !IsVisible) return;
         SearchBox.SelectAll();
+        if (!IsCurrentPanelShow(generation, showRequest) || !IsVisible) return;
         _showCompleted = true;
         _panelSession.MarkShown(generation);
         SetPanelNoActivate(false);
@@ -290,20 +317,25 @@ public partial class MainWindow
             AppLog.Write($"Panel shown in {_showStopwatch.ElapsedMilliseconds}ms ({_lastShowReason})");
         }
 
-        if (_outsideClickHook is null || _outsideClickHookGeneration != generation)
+        if (_outsideClickHook is null) InstallPanelOutsideClickHook();
+    }
+
+    private void InstallPanelOutsideClickHook()
+    {
+        _outsideClickHook?.Dispose();
+        var callbacks = BindPanelOutsideClick(DismissFromOutsideClick);
+        _outsideClickHook = OutsideClickHook.Start(callbacks.IsActive, callbacks.Dismiss);
+    }
+
+    internal (Func<bool> IsActive, Action Dismiss) BindPanelOutsideClick(Action dismiss)
+    {
+        var generation = _panelSession.Generation;
+        var showRequest = _panelShowRequestVersion;
+        bool IsActive() => IsCurrentPanelShow(generation, showRequest) && InteractionEnvironment.IsVisible();
+        return (IsActive, () =>
         {
-            _outsideClickHookGeneration = generation;
-            _outsideClickHook?.Dispose();
-            _outsideClickHook = OutsideClickHook.Start(
-                () => IsCurrentPanelSession(generation) && IsVisible,
-                () =>
-                {
-                    if (IsCurrentPanelSession(generation))
-                    {
-                        DismissFromOutsideClick();
-                    }
-                });
-        }
+            if (IsActive()) dismiss();
+        });
     }
 
     /// <summary>Explicit user cancellation. A normal paste hide uses a separate reason.</summary>
@@ -340,7 +372,7 @@ public partial class MainWindow
         SyncPanelPinToggle();
         if (IsVisible)
         {
-            Hide();
+            base.Hide();
         }
 
         return true;
@@ -371,13 +403,7 @@ public partial class MainWindow
         _focusWatchdog.Stop();
         _foreignFocusTicks = 0;
         _showCompleted = false;
-        if (_openMenu is { IsClosingOrClosed: false } menu)
-        {
-            menu.CloseWithoutOwnerActivation();
-        }
-
-        _menuAnchorItem?.IsMenuAnchor = false;
-        _menuAnchorItem = null;
+        ClosePanelMenuWithoutActivation();
         ResetShowTransition();
 
         var epoch = _geometryEpoch;

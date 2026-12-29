@@ -246,28 +246,22 @@ public static class ThemeService
         }
 
         ApplicationThemeManager.Apply(theme);
-        _applied = theme;
+        if (_applied != theme) SyncTheme(theme);
+        else RefreshWindowSurfaces();
+        RestoreBackdrops();
+    }
 
-        // Apply() raises Changed, which already re-synced the overrides and the surface brush;
-        // repeat here so a theme manager that applies dictionaries without raising the event
-        // still leaves the resources consistent.
+    private static void SyncTheme(ApplicationTheme theme)
+    {
+        _applied = theme;
         ApplyContrastOverrides(theme);
         SyncSurfaceBrush();
         RefreshWindowSurfaces();
 
         // The pinned DWM border colour is theme-aware (dark hairline on the dark surface, light
         // hairline on the light one); a theme switch must repaint every open window's frame.
-        var openWindows = Application.Current?.Windows;
-        var windowList = new List<Window>();
-        if (openWindows is not null)
-        {
-            foreach (Window ow in openWindows)
-            {
-                windowList.Add(ow);
-            }
-        }
-
-        foreach (var window in windowList)
+        if (Application.Current is not { } application) return;
+        foreach (var window in application.Windows.Cast<Window>().ToArray())
         {
             try
             {
@@ -282,18 +276,13 @@ public static class ThemeService
                 // A window mid-close has no hwnd; the next activation re-pins anyway.
             }
         }
-
-        // A real theme change goes through the same backdrop teardown as a no-op one, and the
-        // panel is a standalone top-level window rather than an owned one, so put its backdrop
-        // back explicitly instead of trusting the theme manager to reach it.
-        RestoreBackdrops();
     }
 
     /// <summary>
     /// Re-applies each open window's declared backdrop. Best-effort: a window that is mid-close or
     /// on a machine where the effect is unsupported simply keeps whatever it has.
     /// </summary>
-    private static void RestoreBackdrops(Window? except = null)
+    private static void RestoreBackdrops()
     {
         var windows = Application.Current?.Windows;
         if (windows is null)
@@ -303,17 +292,7 @@ public static class ThemeService
 
         foreach (Window window in windows)
         {
-            if (ReferenceEquals(window, except))
-            {
-                continue;
-            }
-
-            if (window is not Window w)
-            {
-                continue;
-            }
-
-            var declared = GetDeclaredBackdrop(w);
+            var declared = GetDeclaredBackdrop(window);
             if (declared == WindowBackdropType.None)
             {
                 continue;
@@ -321,7 +300,7 @@ public static class ThemeService
 
             try
             {
-                WindowBackdrop.ApplyBackdrop(w, declared);
+                WindowBackdrop.ApplyBackdrop(window, declared);
             }
             catch (Exception ex)
             {
@@ -492,38 +471,7 @@ public static class ThemeService
     /// </summary>
     private static void OnThemeChanged(ApplicationTheme theme, Color systemAccent)
     {
-        _applied = theme;
-        ApplyContrastOverrides(theme);
-        SyncSurfaceBrush();
-        RefreshWindowSurfaces();
-
-        // The pinned DWM border colour is theme-aware (dark hairline on the dark surface, light
-        // hairline on the light one); a theme switch must repaint every open window's frame.
-        var openWindows = Application.Current?.Windows;
-        var windowList = new List<Window>();
-        if (openWindows is not null)
-        {
-            foreach (Window ow in openWindows)
-            {
-                windowList.Add(ow);
-            }
-        }
-
-        foreach (var window in windowList)
-        {
-            try
-            {
-                var hwnd = new System.Windows.Interop.WindowInteropHelper(window).Handle;
-                if (hwnd != IntPtr.Zero)
-                {
-                    Platform.FrameBorder.Repin(hwnd);
-                }
-            }
-            catch
-            {
-                // A window mid-close has no hwnd; the next activation re-pins anyway.
-            }
-        }
+        SyncTheme(theme);
 
         // Changed fires before WPF-UI rebuilds window backgrounds; restoring immediately would
         // be overwritten. One dispatcher turn later the theme manager is done.

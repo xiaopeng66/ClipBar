@@ -11,6 +11,7 @@ internal static class NativeMethods
     public const uint ModControl = 0x0002;
     public const uint ModShift = 0x0004;
     public const uint ModWin = 0x0008;
+    public const uint ModNoRepeat = 0x4000;
 
     public const int GwlExStyle = -20;
     public const int WsExToolWindow = 0x00000080;
@@ -130,16 +131,6 @@ internal static class NativeMethods
     [DllImport("user32.dll")]
     public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
 
-    /// <summary>LWA_ALPHA: the layered window's alpha comes from the bAlpha argument.</summary>
-    public const uint LwaAlpha = 0x2;
-
-    /// <summary>WS_EX_LAYERED: the window is composited per-pixel, enabling alpha fades.</summary>
-    public const int WsExLayered = 0x00080000;
-
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte alpha, uint dwFlags);
-
     /// <summary>
     /// True when any key except the Ctrl modifiers is physically down (GetAsyncKeyState's
     /// high-order state bit). Waiting for other held keys to release prevents them from merging
@@ -153,7 +144,7 @@ internal static class NativeMethods
     /// still in progress.
     /// </summary>
     /// <remarks>
-    /// Only modifiers and mouse buttons qualify: a held Shift/Alt/Win turns Ctrl+V into a
+    /// A held Shift/Alt/Win turns Ctrl+V into a
     /// different shortcut (paste special, Win+V, ...), and a mouse button still down means the
     /// click that triggered the paste has not finished. Scanning every VK code was wrong — media
     /// and browser keys (e.g. 0xB3 play/pause) are reported as down by some keyboards/drivers
@@ -164,16 +155,17 @@ internal static class NativeMethods
         0x01 or 0x02 or 0x04 or 0x05 or 0x06 => true, // mouse left/right/middle/X1/X2
         0x10 or 0xA0 or 0xA1 => true,                 // Shift
         0x12 or 0xA4 or 0xA5 => true,                 // Alt
+        0x56 => true,
         0x5B or 0x5C => true,                         // Win
         _ => false,
     };
 
-    public static bool IsAnyOtherKeyDown()
+    internal static bool IsAnyOtherKeyDown(Func<int, short> readKeyState)
     {
         // Ctrl is deliberately absent: it is part of the shortcut being injected.
         for (var key = 1; key < 256; key++)
         {
-            if (IsPasteConflictKey(key) && IsKeyPhysicallyDown(GetAsyncKeyState(key)))
+            if (IsPasteConflictKey(key) && IsKeyPhysicallyDown(readKeyState(key)))
             {
                 return true;
             }
@@ -181,10 +173,6 @@ internal static class NativeMethods
 
         return false;
     }
-
-    [DllImport("user32.dll")]
-    private static extern short GetAsyncKeyState(int key);
-
 
     public const uint MonitorDefaultToNearest = 0x00000002;
 
@@ -423,9 +411,6 @@ internal static class NativeMethods
         {
         }
     }
-
-    /// <summary>DWMWA_COLOR_NONE: do not draw the system border at all.</summary>
-    public const uint DwmColorNone = 0xFFFFFFFE;
 
     /// <summary>DWMWA_NCRENDERING_POLICY: turns the DWM-drawn frame/shadow on or off.</summary>
     public const int DwmwaNcRenderingPolicy = 2;

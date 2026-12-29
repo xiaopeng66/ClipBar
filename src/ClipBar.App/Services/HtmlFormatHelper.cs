@@ -1,9 +1,11 @@
+using System.Globalization;
 using System.Text;
 
 namespace ClipBar.App.Services;
 
 public static class HtmlFormatHelper
 {
+    public const int MaxFragmentCharacters = ClipboardMonitor.MaxTextLength;
     private const string HeaderTemplate =
         "Version:0.9\r\n" +
         "StartHTML:{0:D10}\r\n" +
@@ -12,7 +14,11 @@ public static class HtmlFormatHelper
         "EndFragment:{3:D10}\r\n";
 
     public static string? ExtractFragment(string? htmlFormat)
+        => ExtractFragment(htmlFormat, out _);
+
+    internal static string? ExtractFragment(string? htmlFormat, out int fragmentLength)
     {
+        fragmentLength = 0;
         if (string.IsNullOrWhiteSpace(htmlFormat))
         {
             return null;
@@ -20,12 +26,21 @@ public static class HtmlFormatHelper
 
         try
         {
-            var bytes = Encoding.UTF8.GetBytes(htmlFormat);
-            var start = ReadOffset(htmlFormat, "StartFragment:");
-            var end = ReadOffset(htmlFormat, "EndFragment:");
-            if (start >= 0 && end > start && end <= bytes.Length)
+            if (!TryReadFragmentOffsets(htmlFormat, out var start, out var end)
+                || end <= start || end > Platform.ClipboardPayloadReader.MaxHtmlBytes)
+                return null;
+
+            var fragmentStart = GetCharacterIndexAtByteOffset(htmlFormat, start);
+            if (fragmentStart < 0) return null;
+            var fragmentEnd = GetCharacterIndexAtByteOffset(htmlFormat, end - start, fragmentStart);
+            if (fragmentEnd > fragmentStart)
             {
-                return Encoding.UTF8.GetString(bytes, start, end - start);
+                fragmentLength = fragmentEnd - fragmentStart;
+                var length = Math.Min(fragmentLength, MaxFragmentCharacters);
+                if (length > 0 && length < fragmentLength
+                    && char.IsHighSurrogate(htmlFormat[fragmentStart + length - 1]))
+                    length--;
+                return htmlFormat.Substring(fragmentStart, length);
             }
         }
         catch (ArgumentException)
@@ -38,34 +53,97 @@ public static class HtmlFormatHelper
         return null;
     }
 
-    public static string Build(string fragment, string? plainText)
+    private static int GetCharacterIndexAtByteOffset(string text, int byteOffset, int startIndex = 0)
     {
-        var body = $"<html><body><!--StartFragment-->{fragment}<!--EndFragment--></body></html>";
-        var headerLength = Encoding.UTF8.GetByteCount(string.Format(HeaderTemplate, 0, 0, 0, 0));
-        var htmlStart = headerLength;
-        var fragmentStart = headerLength + Encoding.UTF8.GetByteCount("<html><body><!--StartFragment-->");
-        var fragmentEnd = fragmentStart + Encoding.UTF8.GetByteCount(fragment);
-        var htmlEnd = htmlStart + Encoding.UTF8.GetByteCount(body);
+        if (byteOffset <= text.Length - startIndex && Ascii.IsValid(text.AsSpan(startIndex, byteOffset)))
+            return startIndex + byteOffset;
 
-        var header = string.Format(HeaderTemplate, htmlStart, htmlEnd, fragmentStart, fragmentEnd);
-        return header + body;
+        var bytes = 0;
+        for (var index = startIndex; index < text.Length; index++)
+        {
+            if (bytes == byteOffset) return index;
+            if (!Rune.TryGetRuneAt(text, index, out var scalar)) return -1;
+            var width = scalar.Utf8SequenceLength;
+            if (bytes + width > byteOffset) return -1;
+            bytes += width;
+            index += scalar.Utf16SequenceLength - 1;
+        }
+        return bytes == byteOffset ? text.Length : -1;
     }
 
-    private static int ReadOffset(string text, string key)
+    public static string Build(string fragment, string? plainText)
     {
-        var index = text.IndexOf(key, StringComparison.OrdinalIgnoreCase);
-        if (index < 0)
-        {
-            return -1;
-        }
+        var (before, after) = TableContext(fragment);
+        var prefix = $"<html><body>{before}<!--StartFragment-->";
+        var suffix = $"<!--EndFragment-->{after}</body></html>";
+        var htmlStart = Encoding.UTF8.GetByteCount(string.Format(CultureInfo.InvariantCulture, HeaderTemplate, 0, 0, 0, 0));
+        var fragmentStart = htmlStart + Encoding.UTF8.GetByteCount(prefix);
+        var fragmentEnd = fragmentStart + Encoding.UTF8.GetByteCount(fragment);
+        var htmlEnd = fragmentEnd + Encoding.UTF8.GetByteCount(suffix);
 
-        index += key.Length;
-        var end = index;
-        while (end < text.Length && char.IsDigit(text[end]))
-        {
-            end++;
-        }
+        var header = string.Format(CultureInfo.InvariantCulture, HeaderTemplate, htmlStart, htmlEnd, fragmentStart, fragmentEnd);
+        return header + prefix + fragment + suffix;
+    }
 
-        return end > index && int.TryParse(text.AsSpan(index, end - index), out var value) ? value : -1;
+    private static (string Before, string After) TableContext(ReadOnlySpan<char> fragment)
+    {
+        var opening = fragment.TrimStart(" \t\r\n\f");
+        while (opening.StartsWith("<!--"))
+        {
+            var commentEnd = opening[4..].IndexOf("-->");
+            if (commentEnd < 0) return ("", "");
+            opening = opening[(4 + commentEnd + 3)..].TrimStart(" \t\r\n\f");
+        }
+        if (!opening.StartsWith("<")) return ("", "");
+        var end = opening.IndexOfAny(" \t\r\n\f>");
+        if (end is < 3 or > 9 || !opening[end..].Contains('>')) return ("", "");
+        return opening[1..end].ToString().ToLowerInvariant() switch
+        {
+            "td" or "th" => ("<table><tr>", "</tr></table>"),
+            "tr" or "thead" or "tbody" or "tfoot" or "caption" or "colgroup" or "col" => ("<table>", "</table>"),
+            _ => ("", ""),
+        };
+    }
+
+    private static bool TryReadFragmentOffsets(ReadOnlySpan<char> text, out int start, out int end)
+    {
+        start = end = -1;
+        var htmlStart = -1;
+        var htmlEnd = -1;
+        var headerBytes = 0;
+        var remaining = text;
+        while (!remaining.IsEmpty)
+        {
+            var bodyStart = htmlStart > 0 ? htmlStart : start;
+            if (bodyStart >= 0 && headerBytes >= bodyStart) break;
+            var length = remaining.IndexOfAny('\r', '\n');
+            if (length < 0) break;
+            var line = remaining[..length].Trim(" \t");
+            var colon = line.IndexOf(':');
+            if (colon < 1 || line[0] == '<') break;
+            var key = line[..colon];
+            var value = line[(colon + 1)..].TrimStart(" \t");
+            if (key.Equals("StartFragment", StringComparison.OrdinalIgnoreCase))
+            {
+                if (start >= 0 || !int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out start)) return false;
+            }
+            else if (key.Equals("EndFragment", StringComparison.OrdinalIgnoreCase))
+            {
+                if (end >= 0 || !int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out end)) return false;
+            }
+            else if (key.Equals("StartHTML", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!int.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out htmlStart)) return false;
+            }
+            else if (key.Equals("EndHTML", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!int.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out htmlEnd)) return false;
+            }
+
+            var newline = remaining[length..].StartsWith("\r\n") ? 2 : 1;
+            headerBytes += Encoding.UTF8.GetByteCount(remaining[..(length + newline)]);
+            remaining = remaining[(length + newline)..];
+        }
+        return start >= headerBytes && start >= htmlStart && end >= 0 && (htmlEnd <= 0 || end <= htmlEnd);
     }
 }

@@ -16,6 +16,7 @@ public static class ImageStore
         string imagesDirectory,
         CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (!source.IsFrozen && source.CanFreeze)
         {
             source.Freeze();
@@ -52,9 +53,20 @@ public static class ImageStore
         var hash = ClipHash.ComputeImage(segment.AsSpan(0, length));
 
         ThrowIfReparsePointDirectory(imagesDirectory);
+        var path = Path.Combine(imagesDirectory, hash + ".png");
+        var saved = new SavedImage(path, output.PixelWidth, output.PixelHeight, length, hash);
+        if (CanMatchSavedImage(saved))
+        {
+            if (await FileMatchesHashAsync(path, hash, cancellationToken).ConfigureAwait(false))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return saved;
+            }
+            ThrowIfReparsePointDirectory(imagesDirectory);
+        }
+
         Directory.CreateDirectory(imagesDirectory);
         ThrowIfReparsePointDirectory(imagesDirectory);
-        var path = Path.Combine(imagesDirectory, hash + ".png");
 
         // F-04: the PNG is written to a unique temp file and atomically moved into place.
         // Writing straight to the final path used to leave a truncated file behind when a
@@ -69,10 +81,7 @@ public static class ImageStore
                 file.Flush(flushToDisk: true);
             }
 
-            var existing = new FileInfo(path);
-            if (existing is { Exists: true, Length: var existingLength }
-                && existingLength == length
-                && !IsReparsePointFile(path)
+            if (CanMatchSavedImage(saved)
                 && await FileMatchesHashAsync(path, hash, cancellationToken).ConfigureAwait(false))
             {
                 // The identical file is already complete (another writer won the race, or the
@@ -83,6 +92,7 @@ public static class ImageStore
             {
                 // Either no file yet, or a damaged one (0 bytes, truncated). Same-volume
                 // replace keeps the swap atomic: readers see the old file or the full one.
+                cancellationToken.ThrowIfCancellationRequested();
                 File.Move(temp, path, overwrite: true);
             }
         }
@@ -93,25 +103,46 @@ public static class ImageStore
             throw;
         }
 
-        return new SavedImage(path, output.PixelWidth, output.PixelHeight, length, hash);
+        return saved;
     }
 
     /// <summary>Copies a stored PNG to a user-chosen path (A4). Never re-encodes.</summary>
-    public static bool SaveAs(string sourcePath, string targetPath)
+    public static bool SaveAs(string sourcePath, string targetPath) =>
+        SaveAs(sourcePath, targetPath, static (input, output) => input.CopyTo(output));
+
+    internal static bool SaveAs(string sourcePath, string targetPath, Action<Stream, Stream> copy)
     {
+        string? pending = null;
         try
         {
-            if (!File.Exists(sourcePath))
+            var source = Path.GetFullPath(sourcePath);
+            var target = Path.GetFullPath(targetPath);
+            var directory = Path.GetDirectoryName(target);
+            if (directory is null || string.Equals(source, target, StringComparison.OrdinalIgnoreCase))
             {
                 return false;
             }
 
-            File.Copy(sourcePath, targetPath, overwrite: true);
+            var temp = Path.Combine(directory, Path.GetRandomFileName());
+            using (var input = File.OpenRead(source))
+            using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                pending = temp;
+                copy(input, output);
+                output.Flush(flushToDisk: true);
+            }
+
+            File.Move(temp, target, overwrite: true);
+            pending = null;
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             return false;
+        }
+        finally
+        {
+            TryDelete(pending);
         }
     }
 
@@ -332,6 +363,12 @@ public static class ImageStore
         }
 
         return removed;
+    }
+
+    private static bool CanMatchSavedImage(SavedImage saved)
+    {
+        var existing = new FileInfo(saved.Path);
+        return existing.Exists && existing.Length == saved.SizeBytes && !IsReparsePointFile(saved.Path);
     }
 
     private static async Task<bool> FileMatchesHashAsync(

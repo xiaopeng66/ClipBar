@@ -11,24 +11,20 @@ namespace ClipBar.App.Services;
 internal readonly record struct PointerRowIdentity(
     string Id, string Hash, long UpdatedAt, bool IsPinned, string? CollectionId, long SnapshotRevision = 0);
 
-internal readonly record struct PointerSelectionRestore(bool ShouldRestore, string? PreviousId);
-
 /// <summary>A release can consume one press, never a different row, binding, publication or HWND.</summary>
 internal sealed class PointerSelectionTransaction
 {
     private PointerRowIdentity _pressed;
-    private string? _previousId;
     private long _bindingVersion;
     private long _publicationVersion;
     private long _inputSequence;
     private IntPtr _windowHandle;
     public bool IsActive { get; private set; }
 
-    public void Begin(PointerRowIdentity pressed, string? previousId, long bindingVersion,
+    public void Begin(PointerRowIdentity pressed, long bindingVersion,
         long publicationVersion, long inputSequence, IntPtr windowHandle)
     {
         _pressed = pressed;
-        _previousId = previousId;
         _bindingVersion = bindingVersion;
         _publicationVersion = publicationVersion;
         _inputSequence = inputSequence;
@@ -50,12 +46,7 @@ internal sealed class PointerSelectionTransaction
         return valid;
     }
 
-    public PointerSelectionRestore Cancel(long currentInputSequence)
-    {
-        var restore = IsActive && _inputSequence == currentInputSequence;
-        IsActive = false;
-        return new PointerSelectionRestore(restore, _previousId);
-    }
+    public void Cancel() => IsActive = false;
 }
 
 /// <summary>Pointer-only paint. It never writes the semantic selector or the history snapshot.</summary>
@@ -156,7 +147,7 @@ internal sealed class PointerSelectionController : IDisposable
         _target = target;
         target.Element.DataContextChanged += OnTargetDataContextChanged;
         target.Element.Unloaded += OnTargetUnloaded;
-        _transaction.Begin(target.Identity, null, target.BindingVersion, target.PublicationVersion, sequence, handle);
+        _transaction.Begin(target.Identity, target.BindingVersion, target.PublicationVersion, sequence, handle);
         if (!_environment.Capture(_inputRoot) || !IsSameGesture(sequence))
         {
             if (IsSameGesture(sequence)) Cancel();
@@ -211,7 +202,7 @@ internal sealed class PointerSelectionController : IDisposable
     internal void Cancel()
     {
         var hadPress = IsActive;
-        _transaction.Cancel(_sequence);
+        _transaction.Cancel();
         _sequence++;
         if (hadPress) Cancelled?.Invoke();
         if (_target is { } target) ClearPressedTarget(target);

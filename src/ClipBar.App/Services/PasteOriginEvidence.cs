@@ -43,14 +43,17 @@ internal sealed class PasteOriginCapture(IPasteHandoffEnvironment desktop, Focus
         {
             var failure = Guard();
             if (failure != PasteFailure.None) return Refuse(failure);
-            if (!PasteTarget.HasVerifiedFocus(target))
+            if (target.Focus.BlocksAutomaticPaste) return Refuse(PasteFailure.FocusUnavailable);
+            if (PasteTarget.ShouldProbeFocusedField(target))
             {
-                if (focused is null) return Refuse(PasteFailure.FocusUnavailable);
+                if (focused is null)
+                    return Refuse(PasteFailure.FocusProbeUnavailable);
                 var proof = await focused.CaptureAsync(target, selfPid, Guard, token).ConfigureAwait(true);
                 failure = Guard();
                 if (failure != PasteFailure.None) return Refuse(failure);
-                if (proof.Field is null) return Refuse(proof.Failure);
-                target = target with { FocusedField = proof.Field };
+                proof = FocusedPasteProof.WithNativeFallback(target, proof);
+                if (proof.Failure != PasteFailure.None) return Refuse(proof.Failure);
+                target = target with { FocusedField = proof.Field, NativeFallbackAuthorized = proof.Field is null };
             }
             return new(target, sequence, PasteFailure.None, Current);
         }
@@ -67,14 +70,14 @@ internal sealed class PasteOriginCapture(IPasteHandoffEnvironment desktop, Focus
         var failure = Guard();
         // Inactive virtual fields cannot be queried. Only the exact verified bar may retain an
         // already-proven field by its live anchor; Handoff re-proves it after normal activation.
-        if (failure == PasteFailure.None && evidence.Target.FocusedField is { } field
+        if (failure == PasteFailure.None && PasteTarget.RequiresFieldRecheck(evidence.Target)
             && desktop.ForegroundWindow == evidence.Target.Window)
         {
             var proof = focused is null ? FocusedPasteResult.Refused(PasteFailure.FocusUnavailable)
                 : await focused.CaptureAsync(evidence.Target, selfPid, Guard, token).ConfigureAwait(true);
             failure = Guard();
             if (failure == PasteFailure.None)
-                failure = proof.Field is null ? proof.Failure : field.Matches(proof.Field) ? PasteFailure.None : PasteFailure.FocusChanged;
+                failure = PasteTarget.MatchFieldProof(evidence.Target, proof);
         }
         return failure == PasteFailure.None ? evidence : evidence.Refuse(failure);
     }
@@ -96,13 +99,14 @@ internal sealed class PasteOriginCapture(IPasteHandoffEnvironment desktop, Focus
                 if (!current.IsForeground) return PasteFailure.ForegroundChanged;
                 if (target.FocusedField is { } liveField)
                     return focused?.CheckLiveField(target, selfPid, liveField) ?? PasteFailure.FocusUnavailable;
-                return target.Focus == current.Focus && PasteTarget.HasVerifiedFocus(target)
+                return target.Focus == current.Focus && PasteTarget.HasNativeSendEvidence(target)
                     ? PasteFailure.None : PasteFailure.FocusChanged;
             }
             if (current.IsForeground || sender?.Allows(foreground, selfWindow) != true)
                 return PasteFailure.ForegroundChanged;
             if (target.FocusedField is { } field)
-                return !PasteTarget.HasVerifiedFocus(target with { Focus = current.Focus })
+                return (target.Focus == current.Focus
+                        || current.Focus == default && current.FocusNotReportedWhileInactive)
                     && focused?.IsAnchorPresent(target, field) == true
                     ? PasteFailure.None : PasteFailure.FocusChanged;
             if (PasteTarget.HasVerifiedFocus(target with { Focus = current.Focus }))

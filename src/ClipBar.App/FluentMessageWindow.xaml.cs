@@ -112,6 +112,35 @@ public partial class FluentMessageWindow : Window
     /// dialog here would disable every thread window, including a panel the user re-opened while
     /// the paste was awaiting (D-C-06).
     /// </summary>
+    internal static void ToastPasteOutcome(PasteOutcome outcome, bool automaticPaste, PasteFailure reason,
+        Window? owner = null)
+    {
+        switch (outcome)
+        {
+            case PasteOutcome.CopyFailed:
+                Toast(L.Get("Panel.CopyFailedMessage"), SymbolRegular.Warning24, L.Get("Panel.CopyFailedTitle"), owner: owner);
+                break;
+            case PasteOutcome.Cancelled:
+                Toast(L.Get(reason == PasteFailure.KeysChanged ? "Panel.PasteCancelledKeys" : "Panel.PasteCancelledMessage"),
+                    SymbolRegular.Warning24, L.Get("Panel.PasteCancelledTitle"), owner: owner);
+                break;
+            case PasteOutcome.CopiedOnly when automaticPaste:
+                Toast(L.Get(CopyOnlyMessageKey(reason)), SymbolRegular.Info24, L.Get("Panel.CopiedTitle"), owner: owner);
+                break;
+        }
+    }
+
+    private static string CopyOnlyMessageKey(PasteFailure reason) => reason switch
+    {
+        PasteFailure.FocusUnavailable or PasteFailure.FocusChanged => "Panel.CopiedOnly.Focus",
+        PasteFailure.FocusProbeUnavailable or PasteFailure.EnvironmentUnavailable => "Panel.CopiedOnly.FocusProbe",
+        PasteFailure.TargetChanged or PasteFailure.ForegroundChanged or PasteFailure.ForegroundDenied => "Panel.CopiedOnly.Window",
+        PasteFailure.PermissionDenied or PasteFailure.PermissionUnknown => "Panel.CopiedOnly.Permission",
+        PasteFailure.KeysTimeout => "Panel.CopiedOnly.Keys",
+        PasteFailure.SendFailed or PasteFailure.SendPartial => "Panel.CopiedOnly.Input",
+        _ => "Panel.CopiedOnlyMessage",
+    };
+
     public static void Toast(
         string message,
         SymbolRegular symbol = SymbolRegular.Info24,

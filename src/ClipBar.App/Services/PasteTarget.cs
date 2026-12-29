@@ -14,6 +14,18 @@ internal enum PasteTargetCaptureRejection
 /// </summary>
 public static class PasteTarget
 {
+    private static readonly HashSet<string> ShellSurfaceClasses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "SHELLDLL_DefView", "#32768",
+        "NotifyIconOverflowWindow", "XamlExplorerHostIslandWindow", "TopLevelWindowForOverflowXamlIsland",
+        "TaskListThumbnailWnd", "MultitaskingViewFrame",
+    };
+
+    private static readonly HashSet<string> NativeEditClasses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Edit", "RichEdit", "RichEdit20A", "RichEdit20W", "RichEdit50W", "RichEditD2DPT",
+    };
+
     public static PasteTargetIdentity Capture(PasteWindowSnapshot window, uint selfProcessId)
     {
         var target = new PasteTargetIdentity(window.Window, window.ProcessId)
@@ -52,16 +64,41 @@ public static class PasteTarget
     }
 
     internal static bool HasVerifiedFocus(PasteTargetIdentity target)
-        => target.Focus.Window != IntPtr.Zero && target.Focus.ProcessId == target.ProcessId
-           && target.Focus.ThreadId != 0 && target.Focus.ThreadId == target.ThreadId
-           && IsSupportedFocusClass(target.Focus.ClassName);
+        => !target.Focus.BlocksAutomaticPaste && IsVerifiedNativeInputSurface(target.Focus.Window, target.Window,
+            target.Focus.ProcessId, target.ProcessId, target.Focus.ThreadId, target.ThreadId,
+            target.Focus.ClassName);
 
-    // Only the actual focused HWND of a standard native edit has field-level identity here.
-    // A browser rendering host, WPF root or arbitrary top-level HWND is not an input field.
-    // Supporting a virtual editor requires a separate verifiable control-identity adapter.
-    internal static bool IsSupportedFocusClass(string? className)
-        => className is "Edit" or "RichEdit" or "RICHEDIT" or "RichEdit20A" or "RichEdit20W"
-            or "RICHEDIT50W" or "RichEditD2DPT";
+    internal static bool ShouldProbeFocusedField(PasteTargetIdentity target)
+        => !target.Focus.BlocksAutomaticPaste && (!HasVerifiedFocus(target) || !IsNativeEditClass(target.Focus.ClassName));
+
+    internal static bool IsNativeEditClass(string? className)
+        => className is not null && NativeEditClasses.Contains(className);
+
+    internal static bool HasNativeSendEvidence(PasteTargetIdentity target)
+        => HasVerifiedFocus(target) && (IsNativeEditClass(target.Focus.ClassName) || target.NativeFallbackAuthorized);
+
+    internal static bool RequiresFieldRecheck(PasteTargetIdentity target)
+        => target.FocusedField is not null || target.NativeFallbackAuthorized;
+
+    internal static PasteFailure MatchFieldProof(PasteTargetIdentity target, FocusedPasteResult proof)
+    {
+        if (target.FocusedField is { } field)
+        {
+            if (proof.Failure != PasteFailure.None) return proof.Failure;
+            return proof.Field is { } current && field.Matches(current) ? PasteFailure.None : PasteFailure.FocusChanged;
+        }
+        if (!target.NativeFallbackAuthorized) return PasteFailure.FocusUnavailable;
+        if (proof.Field is not null) return PasteFailure.FocusChanged;
+        if (proof.Failure == PasteFailure.None) return PasteFailure.FocusUnavailable;
+        return FocusedPasteProof.WithNativeFallback(target, proof).Failure;
+    }
+
+    internal static bool IsVerifiedNativeInputSurface(IntPtr focusWindow, IntPtr rootWindow,
+        uint focusProcessId, uint rootProcessId, uint focusThreadId, uint rootThreadId, string? className)
+        => focusWindow != IntPtr.Zero && focusWindow != rootWindow && rootWindow != IntPtr.Zero
+           && focusProcessId != 0 && focusProcessId == rootProcessId
+           && focusThreadId != 0 && focusThreadId == rootThreadId
+           && !string.IsNullOrWhiteSpace(className) && !IsShellSurfaceClass(className);
 
     public static bool IsCurrent(PasteTargetIdentity target, PasteWindowSnapshot current, uint selfProcessId)
         => IsSameWindow(target, current, selfProcessId) && HasVerifiedFocus(target)
@@ -77,11 +114,7 @@ public static class PasteTarget
            || processName.Equals("SearchUI", StringComparison.OrdinalIgnoreCase)
            || processName.Equals("TextInputHost", StringComparison.OrdinalIgnoreCase);
 
-    private static bool IsShellSurfaceClass(string className) => className is
-        "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd"
-        or "SHELLDLL_DefView" or "#32768" or "NotifyIconOverflowWindow"
-        or "XamlExplorerHostIslandWindow" or "TopLevelWindowForOverflowXamlIsland"
-        or "TaskListThumbnailWnd" or "MultitaskingViewFrame";
+    private static bool IsShellSurfaceClass(string className) => ShellSurfaceClasses.Contains(className);
 
     /// <summary>Whether Ctrl+V may be sent to <paramref name="targetHwnd"/>.</summary>
     public static bool CanSendKeys(

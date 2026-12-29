@@ -63,8 +63,9 @@ public static class HistoryHoverPreview
     private static void OnEnabledChanged(DependencyObject element, DependencyPropertyChangedEventArgs e)
     {
         if (element is not Window window) return;
-        (window.GetValue(TrackerProperty) as WindowTracker)?.Dispose();
-        if ((bool)e.NewValue) window.SetValue(TrackerProperty, new WindowTracker(window));
+        var tracker = window.GetValue(TrackerProperty) as WindowTracker;
+        if (!GetIsEnabled(window)) tracker?.Dispose();
+        else if (tracker is null) window.SetValue(TrackerProperty, new WindowTracker(window));
     }
 
     private static void OnItemChanged(DependencyObject element, DependencyPropertyChangedEventArgs e)
@@ -93,7 +94,7 @@ public static class HistoryHoverPreview
 
     /// <summary>Closed preparation only. Native placement/validation is performed by the tracker.</summary>
     internal static (Popup Popup, HistoryHoverPreviewContent Content, HoverPreviewLayout Layout)? PreparePopup(
-        FrameworkElement anchor, ClipItem item, Rect work, Point pointer, double scale)
+        FrameworkElement anchor, ClipItem item, Rect work, Point pointer, double scale, Func<bool>? validatePublication = null)
     {
         HistoryHoverPreviewContent? content = null;
         Popup? popup = null;
@@ -107,6 +108,7 @@ public static class HistoryHoverPreview
                 {
                     content = new HistoryHoverPreviewContent(item)
                     {
+                        ValidatePublication = validatePublication,
                         MinWidth = HoverPreviewPlacement.MinimumContentWidth,
                         MinHeight = HoverPreviewPlacement.MinimumContentHeight,
                     };
@@ -126,9 +128,9 @@ public static class HistoryHoverPreview
             var frame = (Border)popup.Child;
             frame.Width = selected.OuterBounds.Width / scale;
             frame.Height = selected.OuterBounds.Height / scale;
+            ArrangeClosedFrame(frame);
             if (content.HasInlineBody)
             {
-                ArrangeClosedFrame(frame);
                 if (content.InlineHeightDeficit is { } deficit && deficit > 0)
                 {
                     var grown = HoverPreviewPlacement.GrowHeight(selected, work, scale, deficit);
@@ -141,6 +143,7 @@ public static class HistoryHoverPreview
                 }
                 content.SetInlineOverflow(content.InlineHeightDeficit is > 0);
             }
+            if (!content.HasReadingSpace) { content.Dispose(); return null; }
             return (popup, content, selected);
 
             Popup NewPopup()
@@ -163,7 +166,8 @@ public static class HistoryHoverPreview
         frame.Width = frame.Height = content.Width = content.Height = double.NaN;
         var maxWidth = limit.Width + inset;
         var desiredWidth = content.MeasureDetachedInlineWidth(frame, new Size(maxWidth, limit.Height + inset), scale);
-        var width = Math.Min(maxWidth, HoverPreviewPlacement.RoundOut(desiredWidth, scale) / scale);
+        var widthWithRoundingSlack = (HoverPreviewPlacement.RoundOut(desiredWidth, scale) + 1) / scale;
+        var width = Math.Min(maxWidth, widthWithRoundingSlack);
         var compact = Probe(width);
         if (compact.Height > limit.Height && width < maxWidth)
         {
@@ -274,6 +278,8 @@ public static class HistoryHoverPreview
         private readonly HoverPreviewSession _session = new();
         private readonly DispatcherTimer _timer;
         private FrameworkElement? _anchor;
+        private DependencyPropertyChangedEventHandler? _bindingChanged;
+        private RoutedEventHandler? _unloaded;
         private ClipItem? _item;
         private CandidateIdentity? _identity;
         private Popup? _popup;
@@ -286,6 +292,7 @@ public static class HistoryHoverPreview
         private HwndSource? _popupSource;
         private DispatcherOperation? _validation;
         private long _generation;
+        private long _observation;
         private int _attachmentRetries;
         private int _inlineLayoutRetries;
         private bool _inlineOverflowConfirmed;
@@ -335,82 +342,109 @@ public static class HistoryHoverPreview
             return null;
         }
 
-        private bool CurrentIdentityIsValid()
-        {
-            var anchor = _anchor;
-            if (anchor is null || !anchor.IsVisible || Window.GetWindow(anchor) != _window) return false;
-            var item = ReadCurrentItem(anchor);
-            return ReferenceEquals(_anchor, anchor) && item is not null && ReferenceEquals(item, _item)
+        private bool MatchesCandidate(FrameworkElement anchor, ClipItem? item)
+            => ReferenceEquals(anchor, _anchor) && item is not null && ReferenceEquals(item, _item)
+                && anchor.IsVisible && Window.GetWindow(anchor) == _window
                 && _identity == CandidateIdentity.Read(anchor, item);
+
+        private bool EnsureCurrent(long generation)
+        {
+            if (_disposed || generation != _generation) return false;
+            var valid = _anchor is { IsVisible: true } anchor && Window.GetWindow(anchor) == _window
+                && MatchesCandidate(anchor, ReadCurrentItem(anchor));
+            if (generation != _generation) return false;
+            if (!valid) Cancel();
+            return valid;
         }
 
         private void Arm(FrameworkElement anchor, ClipItem item, Point point, long now)
         {
-            Cancel();
+            if (!ResetCandidate()) return;
             _anchor = anchor;
             _item = item;
             _identity = CandidateIdentity.Read(anchor, item);
-            anchor.DataContextChanged += OnBindingChanged;
-            anchor.Unloaded += OnUnloaded;
+            var generation = _generation;
+            _bindingChanged = (_, _) => { if (generation == _generation) Cancel(); };
+            _unloaded = (_, _) => { if (generation == _generation) Cancel(); };
+            anchor.DataContextChanged += _bindingChanged;
+            anchor.Unloaded += _unloaded;
             _session.Move(item, point, now); // Physical coordinates, independent of the owner's DPI.
             _timer.Start();
         }
 
-        private void Observe(Point point, long now)
+        private bool Observe(Point point, long now)
         {
             var overPopup = _popup?.IsOpen == true && ContainsPoint((int)point.X, (int)point.Y);
             if (_popup is not null && _target is { } target
                 && (!TryReadTarget(target.Pointer, out var frozen) || frozen != target
                     || (!overPopup && (!TryReadTarget(point, out var current)
-                        || current.Monitor != target.Monitor || current.Scale != target.Scale)))) Cancel();
-            ObserveCandidate(overPopup ? null : HitAnchor(point), point, now, overPopup);
+                        || current.Monitor != target.Monitor || current.Scale != target.Scale))))
+            {
+                if (!ResetCandidate()) return false;
+            }
+            return ObserveCandidate(overPopup ? null : HitAnchor(point), point, now, overPopup);
         }
 
         // Acquisition is outside this transition: it consumes only a verified root/viewport hit
         // and popup hit. Tests can exercise the real lifetime without opening a desktop window.
-        private void ObserveCandidate(FrameworkElement? anchor, Point point, long now, bool overPopup)
+        private bool ObserveCandidate(FrameworkElement? anchor, Point point, long now, bool overPopup)
         {
-            if (_popup is not null && overPopup) { _leftAt = null; return; }
+            var observation = ++_observation;
+            if (_popup is not null && overPopup) { _leftAt = null; return false; }
             if (_popup is not null)
             {
-                if (ReferenceEquals(anchor, _anchor)) { _leftAt = null; return; }
+                if (ReferenceEquals(anchor, _anchor)) { _leftAt = null; return false; }
                 // Crossing an adjacent row on the way to the reading card must not steal it.
                 _leftAt ??= now;
-                if (now - _leftAt.Value < 250) return;
-                Cancel();
+                if (now - _leftAt.Value < 250 || !ResetCandidate()) return false;
             }
-            if (anchor is null) { Cancel(); return; }
+            if (anchor is null) { Cancel(); return false; }
+            var generation = _generation;
             var item = ReadCurrentItem(anchor);
-            if (item is null) { Cancel(); return; }
-            if (!ReferenceEquals(anchor, _anchor) || !ReferenceEquals(item, _item) || !CurrentIdentityIsValid())
+            if (generation != _generation || observation != _observation || _disposed) return false;
+            if (item is null) { Cancel(); return false; }
+            if (!MatchesCandidate(anchor, item))
+            {
                 Arm(anchor, item, point, now);
-            else _session.Move(item, point, now);
+                return false;
+            }
+            _session.Move(item, point, now);
+            return true;
         }
 
         private void OnTick(object? sender, EventArgs e)
         {
-            if (_disposed || !_window.IsVisible || !CurrentIdentityIsValid()
-                || !NativeMethods.GetCursorPos(out var point)) { Cancel(); return; }
+            if (_disposed || !_window.IsVisible) { Cancel(); return; }
+            if (!EnsureCurrent(_generation)) return;
+            if (!NativeMethods.GetCursorPos(out var point)) { Cancel(); return; }
             var physical = new Point(point.X, point.Y);
             var overPopup = ContainsPoint(point.X, point.Y);
             if (!overPopup && (Mouse.LeftButton == MouseButtonState.Pressed
                 || Mouse.RightButton == MouseButtonState.Pressed || Mouse.Captured is not null)) { Cancel(); return; }
             var now = Environment.TickCount64;
-            Observe(physical, now);
-            if (_popup?.IsOpen != true && _session.TryOpen(now) is { } item) OpenAt(item, physical);
+            if (Observe(physical, now) && _session.TryOpen(now) is { } item) OpenAt(item, physical);
         }
 
-        private void Open(ClipItem item)
+        private (Popup Popup, HistoryHoverPreviewContent Content, HoverPreviewLayout Layout)? PrepareCandidate(
+            FrameworkElement anchor, ClipItem item, HoverPreviewTarget target)
         {
-            if (NativeMethods.GetCursorPos(out var point)) OpenAt(item, new Point(point.X, point.Y));
+            var generation = _generation;
+            return PreparePopup(anchor, item, target.WorkArea, target.Pointer, target.Scale, () => EnsureCurrent(generation));
         }
 
         private void OpenAt(ClipItem item, Point physical)
         {
-            if (!CurrentIdentityIsValid() || _anchor is null || HitAnchor(physical) != _anchor
-                || !TryReadTarget(physical, out var target)) { Cancel(); return; }
             var generation = _generation;
-            var prepared = PreparePopup(_anchor, item, target.WorkArea, physical, target.Scale);
+            var observation = _observation;
+            if (!ReferenceEquals(item, _item) || !EnsureCurrent(generation) || observation != _observation) return;
+            if (_anchor is null || HitAnchor(physical) != _anchor
+                || !TryReadTarget(physical, out var target)) { Cancel(); return; }
+            var prepared = PrepareCandidate(_anchor, item, target);
+            if (generation != _generation)
+            {
+                prepared?.Content.Dispose();
+                return;
+            }
             if (prepared is null) { Cancel(); return; }
             _content = prepared.Value.Content;
             _popup = prepared.Value.Popup;
@@ -421,8 +455,10 @@ public static class HistoryHoverPreview
                 // A hidden native target is created at the selected PHYSICAL origin, on the
                 // pointer's monitor, before the Popup exists. Its visual is connected but cannot
                 // intercept input. Never divide global desktop coordinates by a monitor scale.
-                _placementSource = CreatePlacementSource(new WindowInteropHelper(_window).Handle,
+                var placementSource = CreatePlacementSource(new WindowInteropHelper(_window).Handle,
                     _layout.Value.OuterBounds.TopLeft);
+                if (generation != _generation) { placementSource.Dispose(); return; }
+                _placementSource = placementSource;
                 var targetHwnd = _placementSource.Handle;
                 if (NativeMethods.MonitorFromWindow(targetHwnd, 0) != target.Monitor
                     || ReadDpi(targetHwnd) != (uint)Math.Round(target.Scale * 96))
@@ -431,7 +467,6 @@ public static class HistoryHoverPreview
                 _popup.PlacementTarget = root;
                 _popup.PlacementRectangle = new Rect(0, 0, 0, 0);
                 _popup.HorizontalOffset = _popup.VerticalOffset = 0;
-                _content.CloseRequested += OnCloseRequested;
                 _content.ContentChanged += OnContentChanged;
                 _content.SizeChanged += OnContentSizeChanged;
                 var frame = (FrameworkElement)_popup.Child;
@@ -439,12 +474,12 @@ public static class HistoryHoverPreview
                 frame.SizeChanged += OnContentSizeChanged;
                 _popup.Opened += OnPopupOpened;
                 _popup.Closed += OnPopupClosed;
-                if (generation != _generation || !CurrentIdentityIsValid()) { Cancel(); return; }
+                if (!EnsureCurrent(generation)) return;
                 _popup.IsOpen = true; // Child remains transparent/non-interactive until validation.
             }
             catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
             {
-                Reject("popup-create-" + exception.GetType().Name);
+                if (generation == _generation) Reject("popup-create-" + exception.GetType().Name);
             }
         }
 
@@ -477,9 +512,12 @@ public static class HistoryHoverPreview
             if (ReferenceEquals(sender, _popup)) QueueValidation();
         }
         private void OnPopupClosed(object? sender, EventArgs e) { if (ReferenceEquals(sender, _popup)) Cancel(); }
-        private void OnFrameLoaded(object sender, RoutedEventArgs e) => QueueValidation();
-        private void OnContentChanged(object? sender, EventArgs e) => QueueValidation();
-        private void OnContentSizeChanged(object sender, SizeChangedEventArgs e) => QueueValidation();
+        private void OnFrameLoaded(object sender, RoutedEventArgs e) { if (ReferenceEquals(sender, _popup?.Child)) QueueValidation(); }
+        private void OnContentChanged(object? sender, EventArgs e) { if (ReferenceEquals(sender, _content)) QueueValidation(); }
+        private void OnContentSizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            if (ReferenceEquals(sender, _content) || ReferenceEquals(sender, _popup?.Child)) QueueValidation();
+        }
 
         private void QueueValidation()
         {
@@ -488,15 +526,16 @@ public static class HistoryHoverPreview
             var popup = _popup;
             _validation = _window.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
             {
+                if (_disposed || generation != _generation || !ReferenceEquals(popup, _popup)) return;
                 _validation = null;
-                if (!_disposed && generation == _generation && ReferenceEquals(popup, _popup) && popup.IsOpen)
-                    CapturePopupSnapshot();
+                if (popup.IsOpen) CapturePopupSnapshot();
             }));
         }
 
         private void CapturePopupSnapshot()
         {
             if (_popup?.IsOpen != true || _content is null || _target is not { } target || _layout is not { } layout) return;
+            var generation = _generation;
             var source = PresentationSource.FromVisual(_content) as HwndSource;
             if (source is null)
             {
@@ -514,8 +553,8 @@ public static class HistoryHoverPreview
                     new IntPtr(style | NativeMethods.WsExNoActivate | NativeMethods.WsExToolWindow));
             }
             var snapshot = ReadWindowSnapshot(source.Handle);
-            if (snapshot is null || !CurrentIdentityIsValid()
-                || !TryReadTarget(target.Pointer, out var currentTarget) || currentTarget != target)
+            if (!EnsureCurrent(generation)) return;
+            if (snapshot is null || !TryReadTarget(target.Pointer, out var currentTarget) || currentTarget != target)
             { Reject("native-geometry-or-candidate"); return; }
             if (_snapshot is null && _content.HasInlineBody && !ValidateInlineBody(_popup, _content, target, layout)) return;
             if (!ValidateNativeGeometry(snapshot, target.Monitor, target.WorkArea, target.Scale, layout, target.Pointer))
@@ -600,7 +639,6 @@ public static class HistoryHoverPreview
 
         internal void Invalidate(DependencyObject element) { if (ReferenceEquals(element, _anchor)) Cancel(); }
         private void Reject(string reason) { AppLog.Write("Hover preview closed: " + reason); Cancel(); }
-        private void OnCloseRequested(object? sender, EventArgs e) => Cancel();
         private void OnMouseDown(object sender, MouseButtonEventArgs e) => Cancel();
         private void OnMouseWheel(object sender, MouseWheelEventArgs e) => Cancel();
         private void OnKeyDown(object sender, KeyEventArgs e) => Cancel();
@@ -610,8 +648,6 @@ public static class HistoryHoverPreview
             if (e.VerticalChange != 0 || e.HorizontalChange != 0 || e.ViewportHeightChange != 0
                 || e.ViewportWidthChange != 0 || e.ExtentHeightChange != 0 || e.ExtentWidthChange != 0) Cancel();
         }
-        private void OnBindingChanged(object sender, DependencyPropertyChangedEventArgs e) => Cancel();
-        private void OnUnloaded(object sender, RoutedEventArgs e) => Cancel();
         private void OnVisibleChanged(object sender, DependencyPropertyChangedEventArgs e) { if (!(bool)e.NewValue) Cancel(); }
         private void OnDeactivated(object? sender, EventArgs e) => Cancel();
         private void OnGeometryChanged(object? sender, EventArgs e) => Cancel();
@@ -619,19 +655,23 @@ public static class HistoryHoverPreview
         private void OnDpiChanged(object sender, DpiChangedEventArgs e) => Cancel();
         private void OnClosed(object? sender, EventArgs e) => Dispose();
 
-        internal void Cancel()
+        internal void Cancel() => ResetCandidate();
+
+        private bool ResetCandidate()
         {
-            ++_generation;
-            _validation?.Abort();
+            var generation = ++_generation;
+            var validation = _validation;
             _validation = null;
             _timer.Stop();
             _session.Cancel();
             _leftAt = null;
             if (_anchor is not null)
             {
-                _anchor.DataContextChanged -= OnBindingChanged;
-                _anchor.Unloaded -= OnUnloaded;
+                if (_bindingChanged is not null) _anchor.DataContextChanged -= _bindingChanged;
+                if (_unloaded is not null) _anchor.Unloaded -= _unloaded;
             }
+            _bindingChanged = null;
+            _unloaded = null;
             _anchor = null;
             _item = null;
             _identity = null;
@@ -645,6 +685,11 @@ public static class HistoryHoverPreview
             _popupSource = null;
             var popup = _popup;
             _popup = null; // Reentrant Closed/Unloaded cannot cancel a newer generation.
+            var content = _content;
+            _content = null;
+            var placementSource = _placementSource;
+            _placementSource = null;
+            validation?.Abort();
             if (popup is not null)
             {
                 popup.Opened -= OnPopupOpened;
@@ -660,22 +705,22 @@ public static class HistoryHoverPreview
                 popup.Child = null;
                 popup.PlacementTarget = null;
             }
-            if (_content is not null)
+            if (content is not null)
             {
-                _content.CloseRequested -= OnCloseRequested;
-                _content.ContentChanged -= OnContentChanged;
-                _content.SizeChanged -= OnContentSizeChanged;
-                _content.Dispose();
-                _content = null;
+                content.ContentChanged -= OnContentChanged;
+                content.SizeChanged -= OnContentSizeChanged;
+                content.Dispose();
             }
-            _placementSource?.Dispose();
-            _placementSource = null;
+            placementSource?.Dispose();
+            return !_disposed && generation == _generation;
         }
 
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
+            if (!GetIsEnabled(_window) && ReferenceEquals(_window.GetValue(TrackerProperty), this))
+                _window.ClearValue(TrackerProperty);
             Cancel();
             _timer.Tick -= OnTick;
             _window.RemoveHandler(Mouse.PreviewMouseMoveEvent, new MouseEventHandler(OnMouseMove));
@@ -690,7 +735,7 @@ public static class HistoryHoverPreview
             _window.SizeChanged -= OnSizeChanged;
             _window.DpiChanged -= OnDpiChanged;
             _window.Closed -= OnClosed;
-            _window.ClearValue(TrackerProperty);
+            if (ReferenceEquals(_window.GetValue(TrackerProperty), this)) _window.ClearValue(TrackerProperty);
         }
     }
 

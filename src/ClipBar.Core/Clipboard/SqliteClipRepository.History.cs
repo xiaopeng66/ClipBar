@@ -216,7 +216,11 @@ public sealed partial class SqliteClipRepository
         await using var connection = await OpenConnectionAsync(cancellationToken, enableHistoryMmap: true).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
         var where = AddHistoryQueryFilters(command, filter, search, collectionId);
-        command.CommandText = $"SELECT DISTINCT source_app FROM clips {HistoryWhere(where)} ORDER BY source_app;";
+        command.CommandText = $"""
+            SELECT source_app FROM (
+                SELECT DISTINCT source_app FROM clips {HistoryWhere(where)}
+            ) ORDER BY source_app;
+            """;
         var result = new List<string?>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))

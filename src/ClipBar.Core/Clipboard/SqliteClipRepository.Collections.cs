@@ -92,17 +92,19 @@ public sealed partial class SqliteClipRepository
         await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = "SELECT EXISTS(SELECT 1 FROM clips WHERE id=$id);";
+        command.CommandText = """
+            SELECT $collectionId IS NULL OR EXISTS(SELECT 1 FROM collections WHERE id=$collectionId) AS target_exists,
+                   collection_id IS $collectionId AS unchanged
+            FROM clips WHERE id=$id;
+            """;
         command.Parameters.AddWithValue("$id", clipId);
-        if (Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) == 0) return false;
-        if (collectionId is not null)
+        command.Parameters.AddWithValue("$collectionId", (object?)collectionId ?? DBNull.Value);
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
         {
-            command.CommandText = "SELECT EXISTS(SELECT 1 FROM collections WHERE id=$collectionId);";
-            command.Parameters.AddWithValue("$collectionId", collectionId);
-            if (Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) == 0)
-                throw new KeyNotFoundException("The target collection no longer exists.");
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return false;
+            if (!reader.GetBoolean(0)) throw new KeyNotFoundException("The target collection no longer exists.");
+            if (reader.GetBoolean(1)) return true;
         }
-        else command.Parameters.AddWithValue("$collectionId", DBNull.Value);
         command.CommandText = "UPDATE clips SET collection_id=$collectionId WHERE id=$id;";
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);

@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Media;
+using System.Windows.Threading;
 using ClipBar.App.Services;
 using ClipBar.App.ViewModels;
 
@@ -28,6 +29,7 @@ public sealed class HistoryViewportPanel : VirtualizingPanel, IScrollInfo
     private double _viewport;
     private double _offset;
     private double _requestedOffset;
+    private double? _measuredOffset;
     private double _topClip;
     private double[] _heights = Array.Empty<double>();
     private int _first;
@@ -35,8 +37,12 @@ public sealed class HistoryViewportPanel : VirtualizingPanel, IScrollInfo
     private bool _endRequested;
     private bool _pageUpRequested;
     private int? _bringBottomNode;
+    private (int Node, bool AllowPartial)? _keepVisible;
     private bool _atEnd;
     private bool _measuring;
+    private bool _measureRetryQueued;
+    private long _membershipVersion;
+    private long _generatedVersion = -1;
     // Isolated diagnostic only; runs with this flag are never used for acceptance timing.
     private readonly List<string>? _layoutTrace = Environment.GetEnvironmentVariable("CLIPBAR_VIEWPORT_LAYOUT_DIAGNOSTIC") == "1" ? [] : null;
     private int _measurePass;
@@ -85,11 +91,13 @@ public sealed class HistoryViewportPanel : VirtualizingPanel, IScrollInfo
         if (owner is null || owner.Display.IsDisposed) return new Size();
         if (!ReferenceEquals(_owner, owner))
         {
+            _membershipVersion++;
             _owner = owner;
             owner.AttachViewport(this);
         }
         if (_measuring) return new Size(_pixelWidth, _pixelHeight);
         _measuring = true;
+        _measuredOffset = null;
         _observeLayout = owner.HasLayoutObserver;
         var started = _observeLayout ? Stopwatch.GetTimestamp() : 0;
         _observedCells = _observedRebinds = 0;
@@ -117,11 +125,11 @@ public sealed class HistoryViewportPanel : VirtualizingPanel, IScrollInfo
             var count = owner.Display.SemanticNodeCount;
             if (count == 0)
             {
-                if (!ClearPadding(0, capacity, update)) return AbortMeasure();
+                if (!owner.Display.ClearPadding(0, update)) return AbortMeasure();
                 _first = _activeCount = 0;
                 _topClip = _requestedOffset = 0;
                 _endRequested = _atEnd = false;
-                owner.Display.RecordViewport(0, 0, update);
+                if (!owner.Display.RecordViewport(0, 0, update)) return AbortMeasure();
                 UpdateScrollInfo(0, 0, 0);
                 return new Size(_pixelWidth, _pixelHeight);
             }
@@ -152,23 +160,31 @@ public sealed class HistoryViewportPanel : VirtualizingPanel, IScrollInfo
             {
                 if (!MeasureForward(first, fraction, capacity, update, out active, out total, out topClip))
                     return AbortMeasure();
+                if (_keepVisible is { } target && target.Node < count &&
+                    (target.Node >= first + active || (!target.AllowPartial && target.Node == first + active - 1
+                        && total - topClip > _pixelHeight + Epsilon)))
+                {
+                    if (!MeasureEndWindow(capacity, update, out first, out active, out total, out topClip, target.Node + 1))
+                        return AbortMeasure();
+                }
                 // Near the tail, a shrink, End, or viewport growth must reveal preceding real
                 // nodes rather than inventing physical padding below the last history row.
                 if (first > 0 && first + active == count && total - topClip < _pixelHeight - Epsilon)
                 {
-                    if (!MeasureEndWindow(capacity, update, out first, out active, out total, out topClip))
+                    if (total >= _pixelHeight)
+                        topClip = total - _pixelHeight;
+                    else if (!MeasureEndWindow(capacity, update, out first, out active, out total, out topClip))
                         return AbortMeasure();
                 }
             }
-            if (!ClearPadding(active, capacity, update)) return AbortMeasure();
-            if (!update.IsCurrent) return AbortMeasure();
+            if (!owner.Display.ClearPadding(active, update)) return AbortMeasure();
 
             _first = first;
             _activeCount = active;
             _topClip = topClip;
             var offset = first + (active == 0 ? 0 : topClip / _heights[0]);
             var viewport = VisibleItemUnits(active, topClip);
-            if (first == 0 && total <= _pixelHeight + Epsilon)
+            if (first == 0 && active == count && total <= _pixelHeight + Epsilon)
             {
                 offset = 0;
                 viewport = count;
@@ -177,7 +193,9 @@ public sealed class HistoryViewportPanel : VirtualizingPanel, IScrollInfo
             _requestedOffset = offset;
             _endRequested = false;
             _atEnd = first + active == count && total - _topClip <= _pixelHeight + Epsilon;
-            owner.Display.RecordViewport(first, active, update);
+            if (!owner.Display.RecordViewport(first, active, update)) return AbortMeasure();
+            _measuredOffset = offset;
+            _keepVisible = null;
             UpdateScrollInfo(count, viewport, offset);
             return new Size(_pixelWidth, _pixelHeight);
         }
@@ -196,23 +214,43 @@ public sealed class HistoryViewportPanel : VirtualizingPanel, IScrollInfo
         var children = InternalChildren;
         var generator = ItemContainerGenerator
             ?? throw new InvalidOperationException("The history panel is not connected to its WPF generator.");
+        if (!update.IsCurrent) return false;
+        var version = _membershipVersion;
+        if (_generatedVersion == version && children.Count == capacity && _owner is { } owner && owner.Display.Slots.Count == capacity
+            && ReferenceEquals(generator, owner.ItemContainerGenerator)
+            && owner.ItemContainerGenerator.Status == GeneratorStatus.ContainersGenerated
+            && HasMatchingContainers(owner, children)) return true;
+        _generatedVersion = -1;
         using (generator.StartAt(new GeneratorPosition(-1, 0), GeneratorDirection.Forward, true))
         {
             for (var index = 0; index < capacity; index++)
             {
-                if (!update.IsCurrent) return false;
+                if (version != _membershipVersion || !update.IsCurrent) return false;
                 var child = generator.GenerateNext(out var newlyRealized) as UIElement
                     ?? throw new InvalidOperationException("WPF did not generate a history slot container.");
-                if (index >= InternalChildren.Count) AddInternalChild(child);
-                else if (!ReferenceEquals(InternalChildren[index], child)) InsertInternalChild(index, child);
+                if (index >= children.Count) AddInternalChild(child);
+                else if (!ReferenceEquals(children[index], child)) InsertInternalChild(index, child);
                 if (newlyRealized) generator.PrepareItemContainer(child);
-                if (!update.IsCurrent) return false;
             }
         }
         // Slot collection membership can only change at its tail; the generator owns all
         // creation/unlinking. There is no cross-source container cache or visual-tree pool.
-        if (InternalChildren.Count > capacity)
-            RemoveInternalChildRange(capacity, InternalChildren.Count - capacity);
+        if (version != _membershipVersion || !update.IsCurrent) return false;
+        if (children.Count > capacity)
+            RemoveInternalChildRange(capacity, children.Count - capacity);
+        if (version != _membershipVersion || children.Count != capacity || !update.IsCurrent) return false;
+        _generatedVersion = version;
+        return true;
+    }
+
+    private static bool HasMatchingContainers(FlatHistoryListBox owner, UIElementCollection children)
+    {
+        var slots = owner.Display.Slots;
+        for (var index = 0; index < children.Count; index++)
+        {
+            if (children[index] is not FlatHistoryListBoxItem cell || !ReferenceEquals(cell.OwnerList, owner)
+                || !ReferenceEquals(cell.Slot, slots[index])) return false;
+        }
         return true;
     }
 
@@ -340,6 +378,23 @@ public sealed class HistoryViewportPanel : VirtualizingPanel, IScrollInfo
 
     private bool MeasureCell(int physical, int semantic, FlatHistoryDisplay.ViewportUpdate update, out double height)
     {
+        if (_owner!.Display.Nodes[semantic].Row is not { HasThumbnail: true } row
+            || physical != _heights.Length - 1 && InternalChildren[physical].RenderSize.Width > 0)
+            return BindAndMeasureCell(physical, semantic, update, out height);
+        var previous = row.DeferThumbnailStart;
+        row.DeferThumbnailStart = true;
+        try
+        {
+            if (!BindAndMeasureCell(physical, semantic, update, out height)) return false;
+        }
+        finally { row.DeferThumbnailStart = previous; }
+        if (physical != _heights.Length - 1 && InternalChildren[physical] is FlatHistoryListBoxItem { RenderSize.Width: > 0 } cell)
+            cell.RefreshVisibleThumbnail(explicitEntry: true);
+        return update.IsCurrent;
+    }
+
+    private bool BindAndMeasureCell(int physical, int semantic, FlatHistoryDisplay.ViewportUpdate update, out double height)
+    {
         height = 0;
         var slot = _owner!.Display.Slots[physical];
         var previousBinding = slot.BindingVersion;
@@ -376,6 +431,7 @@ public sealed class HistoryViewportPanel : VirtualizingPanel, IScrollInfo
     // size. Mark only linkage to already-dirty descendants in the just-rebound visual cell.
     private static bool PropagatePendingMeasure(UIElement element)
     {
+        if (element.Visibility == Visibility.Collapsed) return false;
         var hasDirtyChild = false;
         for (var index = 0; index < VisualTreeHelper.GetChildrenCount(element); index++)
             if (VisualTreeHelper.GetChild(element, index) is UIElement child)
@@ -390,13 +446,6 @@ public sealed class HistoryViewportPanel : VirtualizingPanel, IScrollInfo
         for (var index = 0; index < VisualTreeHelper.GetChildrenCount(parent); index++)
             if (FindImage(VisualTreeHelper.GetChild(parent, index)) is { } found) return found;
         return null;
-    }
-
-    private bool ClearPadding(int active, int capacity, FlatHistoryDisplay.ViewportUpdate update)
-    {
-        for (var index = active; index < capacity; index++)
-            if (!_owner!.Display.BindSlot(index, -1, update)) return false;
-        return update.IsCurrent;
     }
 
     private double VisibleItemUnits(int active, double topClip)
@@ -435,6 +484,7 @@ public sealed class HistoryViewportPanel : VirtualizingPanel, IScrollInfo
 
     protected override void OnItemsChanged(object sender, ItemsChangedEventArgs args)
     {
+        _membershipVersion++;
         base.OnItemsChanged(sender, args);
         // This host changes membership only by supported individual tail Add/Remove.
         // WPF has already unlinked removed generator items before notifying the panel.
@@ -444,8 +494,16 @@ public sealed class HistoryViewportPanel : VirtualizingPanel, IScrollInfo
         InvalidateMeasure();
     }
 
+    protected override void OnClearChildren()
+    {
+        _membershipVersion++;
+        base.OnClearChildren();
+    }
+
     internal void OnProjectionChanged(bool sourceChanged)
     {
+        _measuredOffset = null;
+        _keepVisible = null;
         _pageUpRequested = false;
         _bringBottomNode = null;
         var count = _owner?.Display.SemanticNodeCount ?? 0;
@@ -465,16 +523,20 @@ public sealed class HistoryViewportPanel : VirtualizingPanel, IScrollInfo
         }
         _extent = count;
         _scrollOwner?.InvalidateScrollInfo();
-        InvalidateMeasure();
+        if (_measuring) QueueMeasureRetry();
+        else InvalidateMeasure();
     }
 
     internal void BringNodeIntoView(int semanticIndex, bool acceptPartiallyVisible = false)
     {
         if (_owner is null || semanticIndex < 0 || semanticIndex >= _owner.Display.SemanticNodeCount) return;
+        _owner.CancelPageSelection(this);
+        _keepVisible = null;
         _pageUpRequested = false;
         _bringBottomNode = null;
-        var below = semanticIndex >= _first + _activeCount;
-        if (semanticIndex >= _first && semanticIndex < _first + _activeCount)
+        _endRequested = false;
+        var below = _measuredOffset.HasValue && semanticIndex >= _first + _activeCount;
+        if (_measuredOffset is { } measured && semanticIndex >= _first && semanticIndex < _first + _activeCount)
         {
             var physical = semanticIndex - _first;
             var y = -_topClip;
@@ -482,11 +544,19 @@ public sealed class HistoryViewportPanel : VirtualizingPanel, IScrollInfo
             var height = _heights[physical];
             // Native line navigation accepts an intersecting destination without scrolling.
             // Explicit ScrollIntoView/MakeVisible still require a fully visible row.
-            if (acceptPartiallyVisible && y + height > Epsilon && y < _pixelHeight - Epsilon) return;
-            if (y >= -Epsilon && y + height <= _pixelHeight + Epsilon) return;
+            if ((acceptPartiallyVisible && y + height > Epsilon && y < _pixelHeight - Epsilon)
+                || (y >= -Epsilon && y + height <= _pixelHeight + Epsilon))
+            {
+                if (!IsMeasureValid) _keepVisible = (semanticIndex, acceptPartiallyVisible);
+                if (_requestedOffset != measured)
+                {
+                    _requestedOffset = _offset = measured;
+                    _scrollOwner?.InvalidateScrollInfo();
+                }
+                return;
+            }
             below = y >= 0 && y + height > _pixelHeight + Epsilon;
         }
-        _endRequested = false;
         if (below)
         {
             // Reveal only the missing bottom portion, as native line navigation does.
@@ -534,8 +604,20 @@ public sealed class HistoryViewportPanel : VirtualizingPanel, IScrollInfo
     private Size AbortMeasure()
     {
         _activeCount = 0;
-        InvalidateMeasure();
+        QueueMeasureRetry();
         return new Size(_pixelWidth, _pixelHeight);
+    }
+
+    private void QueueMeasureRetry()
+    {
+        if (_measureRetryQueued || Dispatcher.HasShutdownStarted) return;
+        _measureRetryQueued = true;
+        Dispatcher.InvokeAsync(() =>
+        {
+            _measureRetryQueued = false;
+            if (_owner is { IsDisplayClosed: false } owner && ReferenceEquals(owner.Viewport, this)
+                && (owner.Display.IsPublishing || _generatedVersion != _membershipVersion)) InvalidateMeasure();
+        }, DispatcherPriority.Render);
     }
 
     private static double FiniteDimension(double value, double actual, double previous)
@@ -554,14 +636,26 @@ public sealed class HistoryViewportPanel : VirtualizingPanel, IScrollInfo
         if (changed) _scrollOwner?.InvalidateScrollInfo();
     }
 
+    private bool IsSettledAtEnd(double maximum)
+        => _atEnd && IsMeasureValid && !_measuring && !_pageUpRequested && _bringBottomNode is null
+            && Math.Abs(_offset - maximum) <= Epsilon;
+
     public void SetVerticalOffset(double offset)
     {
         if (double.IsNaN(offset)) throw new ArgumentOutOfRangeException(nameof(offset));
-        _pageUpRequested = false;
-        _bringBottomNode = null;
+        _owner?.CancelPageSelection(this);
+        RequestOffset(offset);
+    }
+
+    private void RequestOffset(double offset)
+    {
+        _keepVisible = null;
         var extent = ExtentHeight;
         var maximum = Math.Max(0, extent - ViewportHeight);
         var end = double.IsPositiveInfinity(offset) || (maximum > Epsilon && offset >= maximum - Epsilon);
+        if ((end || maximum == 0) && IsSettledAtEnd(maximum)) return;
+        _pageUpRequested = false;
+        _bringBottomNode = null;
         var requested = end ? Math.Max(0, extent - 1) : Math.Clamp(offset, 0, Math.Max(0, extent - double.Epsilon));
         if (Math.Abs(requested - _requestedOffset) <= Epsilon && end == _endRequested && (!end || _atEnd)) return;
         _requestedOffset = requested;
@@ -573,14 +667,24 @@ public sealed class HistoryViewportPanel : VirtualizingPanel, IScrollInfo
 
     public void LineUp() => SetVerticalOffset(Math.Max(0, Math.Floor(_offset) - 1));
     public void LineDown() => SetVerticalOffset(Math.Floor(_offset) + 1);
-    public void PageUp()
+    public void PageUp() => ScrollPage(forward: false, keyboard: false);
+    public void PageDown() => ScrollPage(forward: true, keyboard: false);
+    internal void ScrollPage(bool forward, bool keyboard)
     {
+        if (!keyboard) _owner?.CancelPageSelection(this);
+        if (forward)
+        {
+            RequestOffset(_offset + Math.Max(1, _viewport));
+            return;
+        }
+        if (_first == 0 && _topClip == 0 && _requestedOffset == 0 && _offset == 0
+            && IsMeasureValid && !_measuring && !_pageUpRequested && !_endRequested && _bringBottomNode is null) return;
         _pageUpRequested = true;
+        _keepVisible = null;
         _bringBottomNode = null;
         _endRequested = false;
         InvalidateMeasure();
     }
-    public void PageDown() => SetVerticalOffset(_offset + Math.Max(1, _viewport));
     public void MouseWheelUp() => SetVerticalOffset(_offset - Math.Max(1, SystemParameters.WheelScrollLines));
     public void MouseWheelDown() => SetVerticalOffset(_offset + Math.Max(1, SystemParameters.WheelScrollLines));
     public void LineLeft() { }
@@ -603,7 +707,8 @@ public sealed class HistoryViewportPanel : VirtualizingPanel, IScrollInfo
             {
                 var index = _owner.Display.NodeIndexOfRow(row);
                 if (index < 0) return Rect.Empty;
-                BringNodeIntoView(index);
+                if (!_measuring && !_pageUpRequested && !_endRequested && _bringBottomNode is null && _keepVisible is null
+                    && _measuredOffset == _requestedOffset && !_owner.IsPageSelectionPending(this)) BringNodeIntoView(index);
                 return VisibleRectangle(cell);
             }
         }

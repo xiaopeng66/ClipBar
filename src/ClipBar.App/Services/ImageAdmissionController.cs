@@ -76,8 +76,8 @@ internal sealed class ImageAdmissionController(Func<ImageDecodeRequest, Task<Bit
     private long _compactThumbnailRejections;
     // One shared generation, not one waiter/event registration per rejected key. A caller may
     // await the captured generation once, with its own row-lifetime cancellation token.
-    private TaskCompletionSource _capacityChanged = NewCapacitySignal();
-    private readonly TaskCompletionSource[,] _surfaceCapacityChanged = NewSurfaceSignals();
+    private TaskCompletionSource? _capacityChanged;
+    private readonly TaskCompletionSource?[,] _surfaceCapacityChanged = new TaskCompletionSource?[3, 2];
 
     internal ImageAdmissionUsage CaptureUsage()
     {
@@ -94,27 +94,17 @@ internal sealed class ImageAdmissionController(Func<ImageDecodeRequest, Task<Bit
     private static TaskCompletionSource NewCapacitySignal()
         => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    private static TaskCompletionSource[,] NewSurfaceSignals()
-    {
-        var signals = new TaskCompletionSource[3, 2];
-        for (var surface = 0; surface < 3; surface++)
-            for (var use = 0; use < 2; use++) signals[surface, use] = NewCapacitySignal();
-        return signals;
-    }
-
     private void SignalCapacityChange()
     {
         if (_queue.Count >= ImageAdmissionLimits.QueuedUniqueKeys) return;
-        var previous = _capacityChanged;
-        _capacityChanged = NewCapacitySignal();
-        previous.TrySetResult();
+        Signal(ref _capacityChanged);
     }
 
-    private void SignalSurfaceCapacityChange(ImageSurface surface, ImageUse use)
+    private static void Signal(ref TaskCompletionSource? signal)
     {
-        var previous = _surfaceCapacityChanged[(int)surface, (int)use];
-        _surfaceCapacityChanged[(int)surface, (int)use] = NewCapacitySignal();
-        previous.TrySetResult();
+        var previous = signal;
+        signal = null;
+        previous?.TrySetResult();
     }
 
     private void TrackPeaks()
@@ -179,7 +169,8 @@ internal sealed class ImageAdmissionController(Func<ImageDecodeRequest, Task<Bit
             if (_subscribers[(int)surface, (int)quotaUse] >= limit)
             {
                 if (compactThumbnail) _compactThumbnailRejections++;
-                subscription.Reject(_surfaceCapacityChanged[(int)surface, (int)quotaUse].Task);
+                var signal = _surfaceCapacityChanged[(int)surface, (int)quotaUse] ??= NewCapacitySignal();
+                subscription.Reject(signal.Task);
                 return subscription;
             }
             if (!_work.TryGetValue(request.Key, out var work))
@@ -189,7 +180,7 @@ internal sealed class ImageAdmissionController(Func<ImageDecodeRequest, Task<Bit
                 if (!canStart && _queue.Count >= ImageAdmissionLimits.QueuedUniqueKeys)
                 {
                     if (compactThumbnail) _compactThumbnailRejections++;
-                    subscription.Reject(_capacityChanged.Task);
+                    subscription.Reject((_capacityChanged ??= NewCapacitySignal()).Task);
                     return subscription;
                 }
                 work = new Work(request);
@@ -429,7 +420,7 @@ internal sealed class ImageAdmissionController(Func<ImageDecodeRequest, Task<Bit
         var quotaUse = QuotaUse(subscription.Request.Key.Use);
         _subscribers[(int)subscription.Surface, (int)quotaUse]--;
         work.Subscribers.Remove(subscription);
-        SignalSurfaceCapacityChange(subscription.Surface, quotaUse);
+        Signal(ref _surfaceCapacityChanged[(int)subscription.Surface, (int)quotaUse]);
     }
 
     internal void Cancel(ImageAdmissionSubscription subscription)

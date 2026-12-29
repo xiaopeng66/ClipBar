@@ -2,14 +2,18 @@ namespace ClipBar.App.Services;
 
 /// <summary>
 /// Runs cross-process UI Automation without letting a stalled provider block the caller or spawn
-/// an unbounded number of additional workers. A provider that ignores the timeout keeps the single
-/// worker slot until it actually returns; later probes fail closed in the meantime.
+/// an unbounded number of additional workers. A timed-out provider keeps its purpose's slot
+/// until it returns. Automatic gestures cannot occupy the slot reserved for explicit paste.
 /// </summary>
-internal static class BoundedUiAutomation
+internal sealed class BoundedUiAutomation
 {
-    private static readonly SemaphoreSlim WorkerGate = new(1, 1);
+    internal static BoundedUiAutomation Gesture { get; } = new();
+    internal static BoundedUiAutomation Paste { get; } = new();
+    private readonly SemaphoreSlim _workerGate = new(1, 1);
 
-    public static async Task<T> RunAsync<T>(
+    private BoundedUiAutomation() { }
+
+    public async Task<T> RunAsync<T>(
         Func<T> operation,
         TimeSpan timeout,
         T fallback,
@@ -17,7 +21,7 @@ internal static class BoundedUiAutomation
     {
         try
         {
-            if (!await WorkerGate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
+            if (!await _workerGate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
             {
                 return fallback;
             }
@@ -38,13 +42,13 @@ internal static class BoundedUiAutomation
                 }
                 finally
                 {
-                    WorkerGate.Release();
+                    _workerGate.Release();
                 }
             });
         }
         catch (Exception)
         {
-            WorkerGate.Release();
+            _workerGate.Release();
             return fallback;
         }
 

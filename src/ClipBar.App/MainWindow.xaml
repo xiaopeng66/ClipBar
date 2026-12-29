@@ -153,30 +153,10 @@
             </Setter>
         </Style>
 
-        <!-- The themed GroupItem carried a left inset, which made the item containers sit
-             5 DIP short of the list's left edge while staying flush on the right — the
-             "left margin wider than right" the cards showed. A bare header + presenter has
-             no inset of its own, so the containers fill the list symmetrically. -->
-        <Style x:Key="HistoryGroupStyle" TargetType="GroupItem">
-            <Setter Property="Padding" Value="0" />
-            <Setter Property="Margin" Value="0" />
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="GroupItem">
-                        <StackPanel>
-                            <ContentPresenter Content="{TemplateBinding Content}"
-                                              ContentTemplate="{TemplateBinding ContentTemplate}" />
-                            <ItemsPresenter />
-                        </StackPanel>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
         <!-- Flattened semantic headers use the original caption geometry. They are
              physical cells only, never selectable history rows or action containers. -->
         <DataTemplate x:Key="HistoryHeaderTemplate">
-            <TextBlock Text="{Binding Name}"
+            <TextBlock Text="{Binding Name, Mode=OneTime}"
                        Margin="20,10,0,3"
                        FontSize="{x:Static services:AppTypography.SecondarySize}"
                        FontWeight="{x:Static services:AppTypography.SemiBoldWeight}"
@@ -193,7 +173,7 @@
             <Setter Property="IsTabStop" Value="False" />
             <Setter Property="Cursor" Value="Arrow" />
             <Setter Property="FocusVisualStyle" Value="{x:Null}" />
-            <Setter Property="AutomationProperties.Name" Value="{Binding Name}" />
+            <Setter Property="AutomationProperties.Name" Value="{Binding Name, Mode=OneTime}" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ListBoxItem">
@@ -222,26 +202,18 @@
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ListBoxItem">
-                        <Grid>
-                            <!-- The reserved scrollbar column supplies the right 12 DIP inset. -->
-                            <Border x:Name="Card"
-                                    Margin="12,3,0,3"
-                                    Padding="8"
-                                    CornerRadius="10"
-                                    BorderThickness="1"
-                                    BorderBrush="{DynamicResource HistoryCardBorderBrush}"
-                                    Background="{DynamicResource HistoryCardBrush}">
-                                <ContentPresenter />
-                            </Border>
-
-                        </Grid>
+                        <!-- The reserved scrollbar column supplies the right 12 DIP inset. -->
+                        <Border x:Name="Card" DataContext="{x:Null}"
+                                Margin="12,3,0,3"
+                                Padding="8"
+                                CornerRadius="10"
+                                BorderThickness="1"
+                                BorderBrush="{DynamicResource HistoryCardBorderBrush}"
+                                Background="{DynamicResource HistoryCardBrush}">
+                            <ContentPresenter />
+                        </Border>
                         <ControlTemplate.Triggers>
-                            <DataTrigger Binding="{Binding IsPointerOver}" Value="True">
-                                <Setter TargetName="Card" Property="Background"
-                                        Value="{DynamicResource HistoryHoverBrush}" />
-                            </DataTrigger>
-                            <!-- Keep the hover look while this row's menu covers the pointer. -->
-                            <DataTrigger Binding="{Binding IsMenuAnchor}" Value="True">
+                            <DataTrigger Binding="{Binding IsCardHovered}" Value="True">
                                 <Setter TargetName="Card" Property="Background"
                                         Value="{DynamicResource HistoryHoverBrush}" />
                             </DataTrigger>
@@ -642,25 +614,10 @@
                                          previews always keep one column, so disclosure cannot
                                          change their available width or row height. -->
                                     <Grid x:Name="ContentColumn" Grid.Column="0" Background="Transparent"
-                                          services:HistoryHoverPreview.Item="{Binding Model}">
-                                        <Grid.Style>
-                                            <Style TargetType="Grid">
-                                                <Setter Property="Grid.ColumnSpan" Value="1" />
-                                                <Style.Triggers>
-                                                    <MultiDataTrigger>
-                                                        <MultiDataTrigger.Conditions>
-                                                            <Condition Binding="{Binding ShowTextRow}" Value="True" />
-                                                            <Condition Binding="{Binding IsPointerOver}" Value="False" />
-                                                            <Condition Binding="{Binding Path=(services:ItemActionDisclosure.IsKeyboardDisclosureOpen), RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="False" />
-                                                        </MultiDataTrigger.Conditions>
-                                                        <Setter Property="Grid.ColumnSpan" Value="2" />
-                                                    </MultiDataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </Grid.Style>
+                                          services:HistoryHoverPreview.Item="{Binding Model, Mode=OneTime}">
                                         <!-- The shared stationary preview also covers text and file rows. -->
-                                        <Grid MinHeight="30"
-                                              Visibility="{Binding ShowPreview, Converter={StaticResource BoolToVisibility}}">
+                                        <Grid x:Name="PreviewRow" MinHeight="30" DataContext="{x:Null}"
+                                              Visibility="Collapsed">
                                             <controls:HistoryPreviewBorder x:Name="PreviewMeasureBorder"
                                                     HorizontalAlignment="Left"
                                                     Margin="0,2,0,4"
@@ -698,35 +655,18 @@
                                         </Grid>
 
                                         <!-- Small (and every non-image clip): icon slot on the left. -->
-                                        <Grid Visibility="{Binding ShowTextRow, Converter={StaticResource BoolToVisibility}}">
+                                        <Grid x:Name="TextRow">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="Auto" />
                                                 <ColumnDefinition Width="*" />
                                             </Grid.ColumnDefinitions>
-                                            <Border Width="40"
-                                                    Height="40"
-                                                    Margin="0,0,10,0"
-                                                    CornerRadius="10"
-                                                    VerticalAlignment="Center"
-                                                    ClipToBounds="True">
-                                                <Border.Style>
-                                                    <Style TargetType="Border" BasedOn="{StaticResource HistoryTypeBadge}">
-                                                        <Style.Triggers>
-                                                            <DataTrigger Binding="{Binding ShowIconSymbol}" Value="False">
-                                                                <Setter Property="BorderThickness" Value="0" />
-                                                            </DataTrigger>
-                                                        </Style.Triggers>
-                                                    </Style>
-                                                </Border.Style>
-                                                <Grid>
-                                                    <ui:SymbolIcon Style="{StaticResource HistoryTypeGlyph}"
-                                                                   FontSize="18"
-                                                                   HorizontalAlignment="Center"
-                                                                   VerticalAlignment="Center"
-                                                                   Visibility="{Binding ShowIconSymbol, Converter={StaticResource BoolToVisibility}}">
-                                                    </ui:SymbolIcon>
-                                                    <controls:MainThumbnailImage Source="{Binding Thumbnail}"
-                                                        Visibility="{Binding ShowIconImage, Converter={StaticResource BoolToVisibility}}" />
+                                            <Border x:Name="TypeBadge" Margin="0,0,10,0" ClipToBounds="True"
+                                                    Style="{StaticResource HistoryTypeBadge}">
+                                                <Grid DataContext="{x:Null}">
+                                                    <ui:SymbolIcon x:Name="TypeGlyph" Style="{StaticResource HistoryTypeGlyph}"
+                                                                   DataContext="{x:Null}" />
+                                                    <controls:MainThumbnailImage x:Name="IconImage" DataContext="{x:Null}"
+                                                        Source="{Binding Thumbnail}" Visibility="Collapsed" />
                                                 </Grid>
                                             </Border>
 
@@ -756,7 +696,7 @@
                                                     <Border x:Name="TruncationBadge"
                                                             Grid.Column="1"
                                                             Style="{StaticResource TruncationBadge}">
-                                                        <TextBlock Text="{loc:Text Key=Common.Truncated}" VerticalAlignment="Center" />
+                                                        <TextBlock Text="{loc:Text Key=Common.Truncated}" DataContext="{x:Null}" VerticalAlignment="Center" />
                                                     </Border>
                                                 </Grid>
                                             </StackPanel>
@@ -765,63 +705,67 @@
 
                                     <!-- One shared action column: pin/delete sit at the row's right
                                          edge for every clip kind (no overlay on the image). -->
-                                    <StackPanel Grid.Column="1"
+                                    <StackPanel x:Name="ActionLane" Grid.Column="1" Style="{StaticResource ItemActionLane}"
                                                 Orientation="Horizontal"
                                                 VerticalAlignment="Center">
-                                        <Button Style="{StaticResource ItemActionButton}"
-                                                ToolTip="{Binding CollectionTooltip}"
+                                        <controls:HistoryActionButton x:Name="CollectionAction" Style="{StaticResource ItemActionButton}"
                                                 AutomationProperties.Name="{Binding CollectionTooltip}"
+                                                ToolTip="{Binding Path=(AutomationProperties.Name), RelativeSource={RelativeSource Self}}"
                                                 Click="CollectionItem_Click">
-                                            <ui:SymbolIcon Symbol="Star24" FontSize="14">
-                                                <ui:SymbolIcon.Style>
-                                                    <Style TargetType="ui:SymbolIcon">
-                                                        <Setter Property="Foreground" Value="{DynamicResource TextFillColorTertiaryBrush}" />
-                                                        <Style.Triggers>
-                                                            <DataTrigger Binding="{Binding IsFavorite}" Value="True">
-                                                                <Setter Property="Foreground" Value="{DynamicResource BrandStrongBrush}" />
-                                                            </DataTrigger>
-                                                        </Style.Triggers>
-                                                    </Style>
-                                                </ui:SymbolIcon.Style>
-                                            </ui:SymbolIcon>
-                                        </Button>
-                                        <Button Style="{StaticResource ItemActionButton}"
-                                                ToolTip="{Binding PinActionText}" AutomationProperties.Name="{Binding PinActionText}"
+                                            <ui:SymbolIcon x:Name="FavoriteGlyph" Symbol="Star24" Style="{StaticResource ItemActionGlyph}" />
+                                        </controls:HistoryActionButton>
+                                        <controls:HistoryActionButton Style="{StaticResource ItemActionButton}"
+                                                AutomationProperties.Name="{Binding PinActionText}"
+                                                ToolTip="{Binding Path=(AutomationProperties.Name), RelativeSource={RelativeSource Self}}"
                                                 Command="{Binding DataContext.TogglePinCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                 CommandParameter="{Binding}">
-                                            <ui:SymbolIcon Symbol="Pin24" FontSize="14">
-                                                <ui:SymbolIcon.Style>
-                                                    <Style TargetType="ui:SymbolIcon">
-                                                        <Setter Property="Foreground" Value="{DynamicResource TextFillColorTertiaryBrush}" />
-                                                        <Style.Triggers>
-                                                            <DataTrigger Binding="{Binding IsPinned}" Value="True">
-                                                                <Setter Property="Foreground" Value="{DynamicResource BrandStrongBrush}" />
-                                                            </DataTrigger>
-                                                        </Style.Triggers>
-                                                    </Style>
-                                                </ui:SymbolIcon.Style>
-                                            </ui:SymbolIcon>
-                                        </Button>
-                                        <Button Style="{StaticResource ItemActionButton}"
+                                            <ui:SymbolIcon x:Name="PinGlyph" Symbol="Pin24" Style="{StaticResource ItemActionGlyph}" />
+                                        </controls:HistoryActionButton>
+                                        <controls:HistoryActionButton Style="{StaticResource ItemActionButton}"
                                                 ToolTip="{loc:Text Key=Common.Delete}" AutomationProperties.Name="{loc:Text Key=Common.Delete}"
                                                 Command="{Binding DataContext.DeleteCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                 CommandParameter="{Binding}">
-                                            <ui:SymbolIcon Symbol="Delete24"
-                                                           FontSize="14"
+                                            <ui:SymbolIcon Symbol="Delete24" Style="{StaticResource ItemActionGlyph}"
                                                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
-                                        </Button>
+                                        </controls:HistoryActionButton>
                                     </StackPanel>
-                                    <TextBlock Grid.Row="1" Grid.ColumnSpan="2"
-                                               Text="{Binding CollectionBadge}"
-                                               ToolTip="{Binding CollectionTooltip}"
+                                    <TextBlock x:Name="FolderLabel" Grid.Row="1" Grid.ColumnSpan="2" DataContext="{x:Null}"
                                                Margin="2,4,0,0"
                                                FontSize="{x:Static services:AppTypography.MetadataSize}"
                                                FontWeight="{x:Static services:AppTypography.NormalWeight}"
                                                Foreground="{DynamicResource TextFillColorSecondaryBrush}"
                                                TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
                                                Focusable="False" IsHitTestVisible="False"
-                                               Visibility="{Binding IsFavorite, Converter={StaticResource BoolToVisibility}}" />
+                                               Visibility="Collapsed" />
                                 </Grid>
+                                <DataTemplate.Triggers>
+                                    <Trigger SourceName="ActionLane" Property="Opacity" Value="0">
+                                        <Setter TargetName="ContentColumn" Property="Grid.ColumnSpan" Value="2" />
+                                    </Trigger>
+                                    <DataTrigger Binding="{Binding ShowPreview}" Value="True">
+                                        <Setter TargetName="ContentColumn" Property="Grid.ColumnSpan" Value="1" />
+                                        <Setter TargetName="PreviewRow" Property="DataContext" Value="{Binding}" />
+                                        <Setter TargetName="PreviewRow" Property="Visibility" Value="Visible" />
+                                        <Setter TargetName="TextRow" Property="DataContext" Value="{x:Null}" />
+                                        <Setter TargetName="TextRow" Property="Visibility" Value="Collapsed" />
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding ShowIconImage}" Value="True">
+                                        <Setter TargetName="IconImage" Property="DataContext" Value="{Binding DataContext, ElementName=TypeBadge}" />
+                                        <Setter TargetName="IconImage" Property="Visibility" Value="Visible" />
+                                        <Setter TargetName="TypeBadge" Property="BorderThickness" Value="0" />
+                                        <Setter TargetName="TypeGlyph" Property="Visibility" Value="Collapsed" />
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding IsFavorite}" Value="True">
+                                        <Setter TargetName="FavoriteGlyph" Property="Foreground" Value="{DynamicResource BrandStrongBrush}" />
+                                        <Setter TargetName="FolderLabel" Property="DataContext" Value="{Binding}" />
+                                        <Setter TargetName="FolderLabel" Property="Text" Value="{Binding CollectionBadge}" />
+                                        <Setter TargetName="FolderLabel" Property="ToolTip" Value="{Binding ToolTip, ElementName=CollectionAction}" />
+                                        <Setter TargetName="FolderLabel" Property="Visibility" Value="Visible" />
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding IsPinned}" Value="True">
+                                        <Setter TargetName="PinGlyph" Property="Foreground" Value="{DynamicResource BrandStrongBrush}" />
+                                    </DataTrigger>
+                                </DataTemplate.Triggers>
                             </DataTemplate>
                         </controls:FlatHistoryListBox.ItemTemplate>
                     </controls:FlatHistoryListBox>
@@ -989,6 +933,7 @@
                         <Grid>
                             <Button Style="{StaticResource IconButton}"
                                     Click="SourceFilter_Click"
+                                    IsEnabled="{Binding CanInteractWithHistory}"
                                     ToolTip="{Binding SelectedSourceLabel, StringFormat={loc:Text Key=Main.SourceTooltip}}"
                                     AutomationProperties.Name="{loc:Text Key=Main.SourceFilter}">
                                 <ui:SymbolIcon Symbol="Filter24" FontSize="16"

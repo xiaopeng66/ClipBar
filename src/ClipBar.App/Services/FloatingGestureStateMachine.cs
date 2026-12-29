@@ -39,8 +39,8 @@ public sealed class FloatingGestureStateMachine
     private const int DragSelectMinimumMs = 200;
     private const int FiredHoldRadiusPx = 4;
 
-    private readonly int _holdDurationMs;
-    private readonly int _dragThresholdPx;
+    private int _holdDurationMs;
+    private int _dragThresholdPx;
 
     private State _state = State.Idle;
     private int _downX;
@@ -50,6 +50,9 @@ public sealed class FloatingGestureStateMachine
     private bool _holdCancelled;
 
     public FloatingGestureStateMachine(int holdDurationMs, int dragThresholdPx)
+        => SetThresholds(holdDurationMs, dragThresholdPx);
+
+    internal void SetThresholds(int holdDurationMs, int dragThresholdPx)
     {
         _holdDurationMs = Math.Max(50, holdDurationMs);
         _dragThresholdPx = Math.Max(1, dragThresholdPx);

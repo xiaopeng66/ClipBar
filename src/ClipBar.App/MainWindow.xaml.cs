@@ -8,7 +8,6 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Media.Media3D;
 using System.Windows.Threading;
 using ClipBar.App.Platform;
 using ClipBar.App.Localization;
@@ -586,7 +585,7 @@ public partial class MainWindow : Window
 
             if (ImageStore.SaveAs(item.ImagePath!, dialog.FileName))
             {
-                AppLog.Write("Image saved as " + dialog.FileName);
+                AppLog.Write("Image saved");
                 FluentMessageWindow.Toast(
                     L.Format("ImageSave.SavedMessage", System.IO.Path.GetFileName(dialog.FileName)),
                     SymbolRegular.Checkmark24,
@@ -689,10 +688,11 @@ public partial class MainWindow : Window
             return;
         }
 
+        var mouseMenuOpen = _openMenu is { FocusFirstRowOnShow: false, IsClosingOrClosed: false };
         switch (e.Key)
         {
             case Key.Escape:
-                if (_openMenu is { IsVisible: true } openMenu)
+                if (_openMenu is { IsClosingOrClosed: false } openMenu && (mouseMenuOpen || openMenu.IsVisible))
                 {
                     openMenu.Close();
                     e.Handled = true;
@@ -705,9 +705,14 @@ public partial class MainWindow : Window
             case Key.Enter:
                 // A focused button (settings/close/filter/row action) owns Enter: without this
                 // guard the tunnel pasted the selected row instead of invoking the button.
-                if (ViewModel.CanInteractWithHistory && PanelKeyRouting.ShouldPasteOnEnter(
-                        _searchCompositionActive,
-                        FocusIsInsideButton()))
+                var button = FindAncestor<ButtonBase>(e.OriginalSource as DependencyObject)
+                    ?? FindAncestor<ButtonBase>(Keyboard.FocusedElement as DependencyObject);
+                if (mouseMenuOpen)
+                {
+                    e.Handled = button is null or Controls.HistoryActionButton;
+                }
+                else if (ViewModel.CanInteractWithHistory && PanelKeyRouting.ShouldPasteOnEnter(
+                        _searchCompositionActive, button is not null, e.IsRepeat))
                 {
                     ViewModel.PasteSelectedCommand.Execute(null);
                     e.Handled = true;
@@ -718,7 +723,7 @@ public partial class MainWindow : Window
             // deleted the selected history row while the user was only editing the query.
             case Key.Delete when ViewModel.SelectedItem is not null
                 && !PanelKeyScoping.IsRoutedToTextEditor(e.OriginalSource, Keyboard.FocusedElement):
-                ViewModel.DeleteCommand.Execute(ViewModel.SelectedItem);
+                if (!mouseMenuOpen) ViewModel.DeleteCommand.Execute(ViewModel.SelectedItem);
                 e.Handled = true;
                 break;
             case Key.F when Keyboard.Modifiers == ModifierKeys.Control:
@@ -727,20 +732,17 @@ public partial class MainWindow : Window
                 e.Handled = true;
                 break;
             case Key.P when Keyboard.Modifiers == ModifierKeys.Control && ViewModel.SelectedItem is not null:
-                ViewModel.TogglePinCommand.Execute(ViewModel.SelectedItem);
+                if (!mouseMenuOpen) ViewModel.TogglePinCommand.Execute(ViewModel.SelectedItem);
                 e.Handled = true;
                 break;
             case Key.Apps when ViewModel.SelectedItem is not null:
-                OpenClipMenuForSelectedItem();
-                e.Handled = true;
-                break;
             // F10 arrives as a system key in WPF (Key.System + SystemKey), so both forms are
             // required; the Key.F10 case alone never fired.
             case Key.F10 when Keyboard.Modifiers == ModifierKeys.Shift && ViewModel.SelectedItem is not null:
             case Key.System when e.SystemKey == Key.F10
                 && Keyboard.Modifiers == ModifierKeys.Shift
                 && ViewModel.SelectedItem is not null:
-                OpenClipMenuForSelectedItem();
+                if (!mouseMenuOpen) OpenClipMenuForSelectedItem();
                 e.Handled = true;
                 break;
         }
@@ -811,28 +813,6 @@ public partial class MainWindow : Window
         // A composition abandoned by a focus change may never raise its final TextInput event.
         _searchCompositionActive = false;
         UpdateSearchPlaceholder();
-    }
-
-    /// <summary>
-    /// True when the keyboard focus is a button or inside one. The panel's window tunnel runs
-    /// before the button, so Enter must be left alone for the button to invoke.
-    /// </summary>
-    private static bool FocusIsInsideButton()
-    {
-        var element = Keyboard.FocusedElement as DependencyObject;
-        while (element is not null)
-        {
-            if (element is ButtonBase)
-            {
-                return true;
-            }
-
-            element = element is Visual or Visual3D
-                ? VisualTreeHelper.GetParent(element)
-                : LogicalTreeHelper.GetParent(element);
-        }
-
-        return false;
     }
 
     private void UpdateSearchPlaceholder()
@@ -950,9 +930,7 @@ public partial class MainWindow : Window
         HistoryHoverPreview.Cancel(this);
         ClearPointerOver();
         _selectionBeforeRightClick = null;
-        if (_menuAnchorItem is { } anchor) anchor.IsMenuAnchor = false;
-        _menuAnchorItem = null;
-        _openMenu?.CloseWithoutOwnerActivation();
+        ClosePanelMenuWithoutActivation();
     }
 
     private ClipItemViewModel? _pointerOverItem;
@@ -991,10 +969,6 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>
-    /// Right-click on the history: offer the available actions for the row under the pointer.
-    /// Left-click paste is untouched — this handler only ever opens a menu.
-    /// </summary>
     /// <summary>
     /// WPF's ListBoxItem selects itself on right-button-down before any of our handlers run.
     /// A right-click is only a menu request, so the previous selection is captured here and
@@ -1059,10 +1033,18 @@ public partial class MainWindow : Window
     private TrayMenuWindow? OpenClipContextMenu(ClipItemViewModel item, int anchorX, int anchorY, bool fromKeyboard = false)
     {
         var generation = _panelSession.Generation;
+        var showRequest = _panelShowRequestVersion;
         var historyEpoch = _historyEpoch;
-        bool IsRequestCurrent() => IsCurrentPanelSession(generation) && historyEpoch == _historyEpoch
+        var menuVersion = _clipMenuRequestVersion;
+        bool IsRequestCurrent() => IsCurrentPanelShow(generation, showRequest) && historyEpoch == _historyEpoch
+            && menuVersion == _clipMenuRequestVersion
             && ViewModel.CanInteractWithHistory && ReferenceEquals(ViewModel.FindCurrentItem(item.Id), item);
         if (!IsRequestCurrent()) return null;
+        menuVersion = ++_clipMenuRequestVersion;
+        var model = item.Model;
+        var settings = _settings();
+        var plainText = model.Kind == ClipKind.Text
+            ? BindPlainTextPaste(model, settings.PasteOnClick, fromKeyboard, IsRequestCurrent) : default;
 
         // A recycled container/right-click must never put an old snapshot's row back into
         // the new list. Preserve only a selection that is still in the active snapshot.
@@ -1073,22 +1055,19 @@ public partial class MainWindow : Window
 
         _selectionBeforeRightClick = null;
         AppLog.Write($"Clip menu open: clip={item.Id}, kind={item.Kind}, anchor={anchorX},{anchorY}");
-        var model = item.Model;
 
         // The rows come from a pure builder so the menu contents (including the optional Bing
         // action) are covered by tests instead of a desktop run.
         var entries = new List<TrayMenuEntry>();
-        foreach (var row in ClipMenuBuilder.Build(model, _settings()))
+        foreach (var row in ClipMenuBuilder.Build(model, settings))
         {
             switch (row.Kind)
             {
                 case ClipMenuActionKind.PasteAsPlainText:
-                    // Menu rows are Actions: PasteItemCore logs its own failures, so the
-                    // returned task is deliberately fire-and-forget.
                     entries.Add(TrayMenuEntry.Item(
                         row.Title,
-                        () => { _ = PasteItemCore(model, plainTextOnly: true); },
-                        icon: MenuGlyph(SymbolRegular.TextDescription24)));
+                        plainText.Dispatch,
+                        icon: MenuGlyph(SymbolRegular.TextDescription24)) with { PrepareAction = plainText.Prepare });
                     break;
                 case ClipMenuActionKind.SaveImageAs:
                     entries.Add(TrayMenuEntry.Item(
@@ -1133,6 +1112,11 @@ public partial class MainWindow : Window
 
         QueuePanelMenuShow(menu, new Point(anchorX, anchorY), aboveCursor: false,
             IsRequestCurrent, "Open clip menu");
+        if (!fromKeyboard && item.IsPointerOver && ReferenceEquals(_openMenu, menu) && !menu.IsClosingOrClosed)
+        {
+            _menuAnchorItem = item;
+            item.IsMenuAnchor = true;
+        }
 
         return menu;
     }
@@ -1163,7 +1147,13 @@ public partial class MainWindow : Window
     /// <summary>Compact source filter: a funnel button with a menu instead of a wide dropdown.</summary>
     private void SourceFilter_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not FrameworkElement anchor) return;
+        var generation = _panelSession.Generation;
+        var showRequest = _panelShowRequestVersion;
+        var historyEpoch = _historyEpoch;
+        var publication = ViewModel.PublishedHistoryGeneration;
+        bool Current() => IsCurrentPanelShow(generation, showRequest) && historyEpoch == _historyEpoch
+            && ViewModel.CanInteractWithHistory && publication == ViewModel.PublishedHistoryGeneration;
+        if (sender is not FrameworkElement anchor || !Current()) return;
         // Anchor at the top-left footer corner before taking a menu lifetime. A disconnected
         // button cannot be placed on screen and must not suppress auto-hide.
         Rect buttonBounds;
@@ -1184,7 +1174,10 @@ public partial class MainWindow : Window
             // Selection is a semantic ID; labels are startup-localized display text only.
             var value = source.Id;
             var selected = ViewModel.SelectedSource == value;
-            entries.Add(TrayMenuEntry.Item(source.Label, () => ViewModel.SelectedSource = value,
+            entries.Add(TrayMenuEntry.Item(source.Label, () =>
+                {
+                    if (Current()) ViewModel.SelectedSource = value;
+                },
                 bold: selected,
                 icon: selected ? MenuGlyph(SymbolRegular.Checkmark24) : null));
         }
@@ -1199,9 +1192,7 @@ public partial class MainWindow : Window
         var fromKeyboard = System.Windows.Input.InputManager.Current.MostRecentInputDevice
             is System.Windows.Input.KeyboardDevice;
         menu.FocusFirstRowOnShow = fromKeyboard;
-        var generation = _panelSession.Generation;
-        QueuePanelMenuShow(menu, buttonBounds.TopLeft, aboveCursor: true,
-            () => IsCurrentPanelSession(generation), "Open source menu", buttonBounds);
+        QueuePanelMenuShow(menu, buttonBounds.TopLeft, aboveCursor: true, Current, "Open source menu", buttonBounds);
     }
 
     /// <summary>Opens the clip's text as a Bing query in the default browser.</summary>
